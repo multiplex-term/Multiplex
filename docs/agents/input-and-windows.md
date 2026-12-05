@@ -720,7 +720,9 @@ routing, tab moves, keyboard avoidance, or secret fields.
   headless route can drive a held software key, so this shipped on
   device testing alone; if IME regresses, suspect a mutation path that
   reads the buffer without clearing filler first. Both constants are
-  tuning knobs.
+  tuning knobs. SwiftTerm 1.99.5 ships its own answer (#861, a
+  placeholder of spaces sized from the cursor column); it is merged but
+  never seeded — `swiftterm-fork.md` has why and what would reopen it.
 
 ## Key rail and the keyboard lock
 

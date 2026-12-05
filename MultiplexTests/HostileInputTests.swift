@@ -116,9 +116,9 @@ final class HostileInputTests: XCTestCase {
             terminal.feed(text: "\u{1B}[22;0t")
         }
         XCTAssertLessThanOrEqual(
-            terminal.terminalTitleStack.count, Terminal.maxTitleStackDepth)
+            terminal.terminalTitleStack.count, Terminal.maximumTitleStackDepth)
         XCTAssertLessThanOrEqual(
-            terminal.terminalIconStack.count, Terminal.maxTitleStackDepth)
+            terminal.terminalIconStack.count, Terminal.maximumTitleStackDepth)
     }
 
     func testSixelWithoutALineTerminatorDoesNotTrap() {

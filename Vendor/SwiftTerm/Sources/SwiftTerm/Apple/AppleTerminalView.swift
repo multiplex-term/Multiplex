@@ -104,12 +104,25 @@ struct ImmutableFontReference: @unchecked Sendable {
     var value: TTFont { storage }
 }
 
+/// Immutable `CTFont` array captured once on the main actor so per-run
+/// primary-font checks do not allocate.
+struct ImmutableCTFontList: @unchecked Sendable {
+    let values: [CTFont]
+
+    @MainActor
+    init (_ fonts: [CTFont]) {
+        values = fonts.map { ImmutableFontReference($0 as TTFont).value as CTFont }
+    }
+}
+
 /// The four immutable fonts used by one frame.
 struct FrameFontSet: Sendable {
     private let normalReference: ImmutableFontReference
     private let boldReference: ImmutableFontReference
     private let italicReference: ImmutableFontReference
     private let boldItalicReference: ImmutableFontReference
+    private let unCascadedPrimaryFaces: ImmutableCTFontList
+    let cascadeSignature: UInt64
 
     @MainActor
     init (_ fonts: TerminalView.FontSet) {
@@ -117,12 +130,27 @@ struct FrameFontSet: Sendable {
         boldReference = ImmutableFontReference(fonts.bold)
         italicReference = ImmutableFontReference(fonts.italic)
         boldItalicReference = ImmutableFontReference(fonts.boldItalic)
+        unCascadedPrimaryFaces = ImmutableCTFontList(fonts.unCascadedPrimaryFaces)
+        cascadeSignature = fonts.cascadeSignature
     }
 
     var normal: TTFont { normalReference.value }
     var bold: TTFont { boldReference.value }
     var italic: TTFont { italicReference.value }
     var boldItalic: TTFont { boldItalicReference.value }
+
+    /// True when `font` is one of the frame's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
+    func contains (_ font: CTFont) -> Bool {
+        FontCascade.isPrimaryFace(
+            font,
+            normal: normal as CTFont,
+            bold: bold as CTFont,
+            italic: italic as CTFont,
+            boldItalic: boldItalic as CTFont,
+            unCascadedPrimaryFaces: unCascadedPrimaryFaces.values)
+    }
 
     func underlinePosition () -> CGFloat {
 #if os(macOS)
@@ -149,48 +177,69 @@ struct FrameColor: Sendable, Hashable {
 
     @MainActor
     init (_ color: TTColor, view: TerminalView) {
+#if os(macOS)
+        self.init(color, appearance: view.effectiveAppearance)
+#else
+        self.init(color, traitCollection: view.traitCollection)
+#endif
+    }
+
+#if !os(macOS)
+    /// Resolves `color` for `traitCollection`. Views without a `TerminalView`
+    /// use this.
+    @MainActor
+    init (_ color: TTColor, traitCollection: UITraitCollection) {
         var red: CGFloat = 0
         var green: CGFloat = 0
         var blue: CGFloat = 0
         var alpha: CGFloat = 1
-#if os(macOS)
-        var converted: TTColor?
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            converted = color.usingColorSpace(.sRGB)
-        }
-        let captured: Bool
-        if let converted {
-            converted.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-            captured = true
-        } else {
-            captured = false
-        }
-#else
-        let resolved = color.resolvedColor(with: view.traitCollection)
+        let resolved = color.resolvedColor(with: traitCollection)
         let captured = resolved.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-#endif
         if !captured {
             // Pattern colors and colors in unsupported spaces use a stable
             // terminal-color fallback. Do this conversion on the main actor.
-#if os(macOS)
-            let fallback = color.getTerminalColor()
-#else
             let fallback = resolved.getTerminalColor()
-#endif
             red = CGFloat(fallback.red) / 65535
             green = CGFloat(fallback.green) / 65535
             blue = CGFloat(fallback.blue) / 65535
-#if os(macOS)
-            alpha = 1
-#else
             alpha = resolved.cgColor.alpha
-#endif
         }
         self.red = min(max(red, 0), 1)
         self.green = min(max(green, 0), 1)
         self.blue = min(max(blue, 0), 1)
         self.alpha = min(max(alpha, 0), 1)
     }
+#endif
+
+#if os(macOS)
+    /// Resolves `color` in `appearance`. Views without a `TerminalView` use this.
+    @MainActor
+    init (_ color: TTColor, appearance: NSAppearance) {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 1
+        var converted: TTColor?
+        appearance.performAsCurrentDrawingAppearance {
+            converted = color.usingColorSpace(.sRGB)
+        }
+        if let converted {
+            converted.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        } else {
+            // Pattern colors and colors in unsupported spaces use a stable
+            // terminal-color fallback. Do this conversion on the main actor.
+            let fallback = color.getTerminalColor()
+            red = CGFloat(fallback.red) / 65535
+            green = CGFloat(fallback.green) / 65535
+            blue = CGFloat(fallback.blue) / 65535
+            alpha = 1
+        }
+        self.red = min(max(red, 0), 1)
+        self.green = min(max(green, 0), 1)
+        self.blue = min(max(blue, 0), 1)
+        self.alpha = min(max(alpha, 0), 1)
+    }
+#endif
 
     var nativeColor: TTColor {
 #if os(macOS)
@@ -209,6 +258,15 @@ struct FrameAppearance: Sendable, Equatable {
     let selectedTextForegroundColor: FrameColor
     let caretColor: FrameColor
     let caretTextColor: FrameColor
+    /// The host's link color, or `nil` when links keep their own colors.
+    let linkColor: FrameColor?
+    /// Overrides only the underline of highlighted links.
+    let linkUnderlineColor: FrameColor?
+    /// The background of the cells that "highlight all matches" paints, or
+    /// `nil` for a view that has no search.
+    var searchMatchBackgroundColor: FrameColor? = nil
+    /// The text color of those cells; `nil` keeps the cell's own color.
+    var searchMatchForegroundColor: FrameColor? = nil
 }
 
 /// Caches main-actor font copies and dynamic-color resolution for frame input.
@@ -221,6 +279,10 @@ final class FrameCaptureCache {
     private var sourceFonts: [TTFont] = []
     private var cachedFonts: FrameFontSet?
     private var sourceColors: [TTColor] = []
+    private var sourceLinkColor: TTColor?
+    private var sourceLinkUnderlineColor: TTColor?
+    private var sourceSearchMatchBackgroundColor: TTColor?
+    private var sourceSearchMatchForegroundColor: TTColor?
     private var appearanceSignature = 0
     private var cachedAppearance: FrameAppearance?
 
@@ -233,6 +295,7 @@ final class FrameCaptureCache {
         let current = [view.fontSet.normal, view.fontSet.bold,
                        view.fontSet.italic, view.fontSet.boldItalic]
         if let cachedFonts,
+           cachedFonts.cascadeSignature == view.fontSet.cascadeSignature,
            sourceFonts.count == current.count,
            zip(sourceFonts, current).allSatisfy({ $0.0.isEqual($0.1) }) {
             return cachedFonts
@@ -256,6 +319,10 @@ final class FrameCaptureCache {
             view.effectiveCaretColor,
             view.effectiveCaretTextColor
         ]
+        let linkColor = view.linkColor
+        let linkUnderlineColor = view.linkUnderlineColor
+        let searchMatchBackgroundColor = view.searchMatchBackgroundColor
+        let searchMatchForegroundColor = view.searchMatchForegroundColor
 #if os(macOS)
         let signature = view.effectiveAppearance.name.rawValue.hashValue
 #else
@@ -264,7 +331,12 @@ final class FrameCaptureCache {
         if let cachedAppearance,
            appearanceSignature == signature,
            sourceColors.count == current.count,
-           zip(sourceColors, current).allSatisfy({ $0.0.isEqual($0.1) }) {
+           zip(sourceColors, current).allSatisfy({ $0.0.isEqual($0.1) }),
+           sourceLinkColor?.isEqual(linkColor) ?? (linkColor == nil),
+           sourceLinkUnderlineColor?.isEqual(linkUnderlineColor) ?? (linkUnderlineColor == nil),
+           sourceSearchMatchBackgroundColor?.isEqual(searchMatchBackgroundColor) ?? false,
+           sourceSearchMatchForegroundColor?.isEqual(searchMatchForegroundColor)
+               ?? (searchMatchForegroundColor == nil) {
             return cachedAppearance
         }
 
@@ -274,8 +346,16 @@ final class FrameCaptureCache {
             selectedTextBackgroundColor: FrameColor(current[2], view: view),
             selectedTextForegroundColor: FrameColor(current[3], view: view),
             caretColor: FrameColor(current[4], view: view),
-            caretTextColor: FrameColor(current[5], view: view))
+            caretTextColor: FrameColor(current[5], view: view),
+            linkColor: linkColor.map { FrameColor($0, view: view) },
+            linkUnderlineColor: linkUnderlineColor.map { FrameColor($0, view: view) },
+            searchMatchBackgroundColor: FrameColor(searchMatchBackgroundColor, view: view),
+            searchMatchForegroundColor: searchMatchForegroundColor.map { FrameColor($0, view: view) })
+        sourceSearchMatchBackgroundColor = searchMatchBackgroundColor
+        sourceSearchMatchForegroundColor = searchMatchForegroundColor
         sourceColors = current
+        sourceLinkColor = linkColor
+        sourceLinkUnderlineColor = linkUnderlineColor
         appearanceSignature = signature
         cachedAppearance = result
 #if DEBUG
@@ -296,9 +376,6 @@ struct ViewLineSegment {
     /// it belongs to, so glyphs can be positioned by cell (combining marks
     /// share their base's cell instead of shifting the column grid).
     let utf16ToCellOrdinal: [Int]
-    /// True when every cell contributed exactly one UTF-16 unit, so the map
-    /// is the identity and glyph index arithmetic can position runs directly.
-    let utf16IsCellIdentity: Bool
 
     var columnSpan: Int {
         return max(0, characterCount * columnWidth)
@@ -310,6 +387,16 @@ struct ViewLineSegment {
             return utf16ToCellOrdinal[index]
         }
         return max(0, utf16ToCellOrdinal.last ?? 0)
+    }
+
+    /// Terminal-cell ordinals covered by a UTF-16 source range. Unlike glyph
+    /// counts, this includes every cell a ligature consumed.
+    func cellOrdinals(in range: CFRange) -> Range<Int> {
+        guard range.length > 0 else { return 0..<0 }
+        let first = cellOrdinal(forUTF16: range.location)
+        let last = cellOrdinal(forUTF16: range.location + range.length - 1)
+        // cellOrdinal clamps out-of-range indices; keep the Range valid.
+        return first..<(max(first, last) + 1)
     }
 }
 
@@ -380,6 +467,9 @@ struct PreparedRun {
     let glyphPolicy: TerminalGlyphPlacementPolicy?
     /// True when the run carries underline or strikethrough attributes.
     let hasDecorations: Bool
+    /// Terminal cells the run's source text came from; spans its background
+    /// and decorations.
+    let sourceCells: Range<Int>
     let attributes: NSDictionary
 }
 
@@ -413,6 +503,10 @@ final class CoreGraphicsRenderCache {
 
     func clearColors() {
         cgColors.removeAll(keepingCapacity: true)
+    }
+
+    func clearLines() {
+        ctLines.removeAll(keepingCapacity: true)
     }
 
     /// Only short segments are cached. They are isolated BiDi cells whose
@@ -464,48 +558,19 @@ struct SnapshotSelectionResolver {
 
     func columns (forRow row: Int) -> Range<Int>? {
         guard style.selectionActive else { return nil }
-        let start = style.selectionStart
-        let end = style.selectionEnd
-        var lower = 0
-        var upper = 0
-
-        if start.row == end.row, row == start.row {
-            if start.col < end.col {
-                lower = start.col
-                upper = end.col + (end.col == cols - 1 ? 1 : 0)
-            } else if start.col > end.col {
-                lower = end.col
-                upper = start.col
-            }
-        } else if end.row > start.row {
-            if row == start.row {
-                lower = start.col
-                upper = cols
-            } else if row > start.row, row < end.row {
-                upper = cols
-            } else if row == end.row {
-                upper = end.col + (end.col == cols - 1 ? 1 : 0)
-            }
-        } else if start.row > end.row {
-            if row == end.row {
-                lower = end.col
-                upper = cols
-            } else if row > end.row, row < start.row {
-                upper = cols
-            } else if row == start.row {
-                upper = start.col + (start.col == cols - 1 ? 1 : 0)
-            }
+        guard let columns = SelectionService.selectedColumns(
+            row: row, cols: cols, start: style.selectionStart, end: style.selectionEnd,
+            block: style.selectionIsBlock, exclusiveEnd: false) else {
+            return nil
         }
-
         // Multiplex patch: with a clamp rectangle the highlight, like the
         // extraction, covers only the pane's column span — full-width
         // middle rows would wash over neighbor panes.
-        if let clamp = style.selectionClampColumns {
-            lower = max(lower, clamp.lowerBound)
-            upper = min(upper, clamp.upperBound + 1)
+        guard let clamp = style.selectionClampColumns else {
+            return columns
         }
-        lower = max(0, min(lower, cols))
-        upper = max(lower, min(upper, cols))
+        let lower = max(columns.lowerBound, clamp.lowerBound)
+        let upper = min(columns.upperBound, clamp.upperBound + 1)
         return lower < upper ? lower..<upper : nil
     }
 }
@@ -527,6 +592,9 @@ struct FrameViewState: Sendable {
     let commandActive: Bool
     let textBlinkVisible: Bool
     let notifyUpdateChanges: Bool
+    /// The view's "highlight all matches" option. The render owner reads the
+    /// option only from here.
+    let highlightsAllSearchMatches: Bool
 
     // What SnapshotRenderContext reads, plus the geometry the frame tick uses
     // to compute its dirty region.
@@ -539,12 +607,16 @@ struct FrameViewState: Sendable {
     let cellPixelHeight: Int
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
+    let metalTextBlending: MetalTextBlending
     let fontSmoothing: Bool
     let antiAliasCustomBlockGlyphs: Bool
     let cursorHasFocus: Bool
     let appearance: FrameAppearance
     let customBlockGlyphs: Bool
     let useBrightColors: Bool
+    let collapseBrightColorsToBase: Bool
+    let minimumContrastRatio: CGFloat
+    let translucentCellBackgrounds: Bool
     let bidiHostPolicy: BidiHostPolicy
     let glyphFallbackProvider: (any TerminalGlyphFallbackProvider)?
 
@@ -554,6 +626,8 @@ struct FrameViewState: Sendable {
     var selectedTextForegroundColor: FrameColor { appearance.selectedTextForegroundColor }
     var caretColor: FrameColor { appearance.caretColor }
     var caretTextColor: FrameColor { appearance.caretTextColor }
+    var linkColor: FrameColor? { appearance.linkColor }
+    var linkUnderlineColor: FrameColor? { appearance.linkUnderlineColor }
 
     @MainActor
     init (view: TerminalView) {
@@ -562,6 +636,7 @@ struct FrameViewState: Sendable {
         commandActive = view.commandActive
         textBlinkVisible = view.textBlinkVisible
         notifyUpdateChanges = view.notifyUpdateChanges
+        highlightsAllSearchMatches = view.highlightsAllSearchMatches
 
         fonts = view.frameCaptureCache.fonts(for: view)
         cellDimension = view.cellDimension
@@ -586,10 +661,18 @@ struct FrameViewState: Sendable {
         cellPixelHeight = cellPixelDimension(cellDimension.height, scale: backingScale)
         imageScale = view.getImageScale()
         metalBufferingMode = view.metalBufferingMode
+        metalTextBlending = view.metalTextBlending
         antiAliasCustomBlockGlyphs = view.antiAliasCustomBlockGlyphs
         appearance = view.frameCaptureCache.appearance(for: view)
         customBlockGlyphs = view.customBlockGlyphs
         useBrightColors = view.useBrightColors
+        collapseBrightColorsToBase = view.collapseBrightColorsToBase
+        minimumContrastRatio = view.minimumContrastRatio
+#if os(macOS)
+        translucentCellBackgrounds = view.translucentCellBackgrounds
+#else
+        translucentCellBackgrounds = false
+#endif
         bidiHostPolicy = view.bidiHostPolicy
         glyphFallbackProvider = view.glyphFallbackProvider
     }
@@ -615,8 +698,14 @@ struct MainFrameEffects: Sendable {
     var scrollPosition: Double
     var blinkRows: [Int] = []
     var resizedTo: FrameTerminalSize? = nil
+    /// Not nil when the "highlight all matches" search was too slow: ask
+    /// for a frame after this time, in seconds, to search again.
+    var searchRetryDelay: TimeInterval? = nil
 #if os(macOS)
     var scroller: TerminalView.ScrollerState? = nil
+    /// The selection the frame shows, so VoiceOver hears of a change to it
+    /// rather than of every frame.
+    var selection: SnapshotSelectionState = .empty
 #endif
 }
 
@@ -628,7 +717,19 @@ struct SnapshotNativeColors {
     let selectedTextForegroundColor: TTColor
     let caretColor: TTColor
     let caretTextColor: TTColor
+    let linkColor: TTColor?
+    let linkUnderlineColor: TTColor?
     let ansiColors: [TTColor]
+    var searchMatchBackgroundColor: TTColor? = nil
+    var searchMatchForegroundColor: TTColor? = nil
+}
+
+/// The highlight that covers a cell. The selection, which holds the current
+/// search match, has priority.
+enum CellHighlight {
+    case none
+    case selection
+    case searchMatch
 }
 
 struct SnapshotRenderContext {
@@ -638,6 +739,7 @@ struct SnapshotRenderContext {
     let renderingScale: CGFloat
     let imageScale: CGFloat
     let metalBufferingMode: MetalBufferingMode
+    let metalTextBlending: MetalTextBlending
     let fontSmoothing: Bool
     let antiAliasCustomBlockGlyphs: Bool
     let cursorHasFocus: Bool
@@ -647,6 +749,10 @@ struct SnapshotRenderContext {
     let selectedTextForegroundColor: TTColor
     let caretColor: TTColor
     let caretTextColor: TTColor
+    /// Replaces the foreground and underline color of highlighted link cells;
+    /// `nil` keeps the cell's own colors.
+    let linkColor: TTColor?
+    let linkUnderlineColor: TTColor?
     let ansiColors: [TTColor]
     let selection: SnapshotSelectionResolver
     let textBlinkVisible: Bool
@@ -654,10 +760,38 @@ struct SnapshotRenderContext {
     let linkHighlightMode: LinkHighlightMode
     let commandActive: Bool
     let customBlockGlyphs: Bool
+    let enableOsc8Hyperlinks: Bool
     let useBrightColors: Bool
+    let collapseBrightColorsToBase: Bool
+    let minimumContrastRatio: CGFloat
+    /// The alpha explicit cell backgrounds are drawn with, or nil when they
+    /// stay opaque. Set when `translucentCellBackgrounds` is on and the
+    /// default background is translucent; it is the default background's own
+    /// alpha, so colored rows read as part of the same surface.
+    ///
+    /// While it is set, both renderers paint background fills by *replacing*
+    /// the default background beneath them instead of compositing over it,
+    /// so an explicit cell ends at exactly this alpha (a source-over fill at
+    /// 0.4 over a 0.4 underlay would end at 0.64).
+    let translucentCellBackgroundAlpha: CGFloat?
+    /// The selection highlight as it is painted. While
+    /// `translucentCellBackgroundAlpha` is set, background fills replace the
+    /// default background, so the selection color arrives already composited
+    /// over it; the pixels match the highlight drawn over the default background.
+    let selectionFillColor: TTColor
+    /// The columns of the search matches, by screen row; see
+    /// `TerminalSnapshot.searchMatchRows`.
+    let searchMatchRows: [[Range<Int>]]
+    let searchMatchFirstRow: Int
+    /// The search match highlight as it is painted, composited in the same
+    /// way as `selectionFillColor`. `nil` paints no match.
+    let searchMatchFillColor: TTColor?
+    /// The text color of a search match; `nil` keeps the cell's own color.
+    let searchMatchForegroundColor: TTColor?
     let bidiHostPolicy: BidiHostPolicy
     let glyphFallbackProvider: (any TerminalGlyphFallbackProvider)?
     let cols: Int
+    let rows: Int
 
     /// Identifies the values used to build attributed-string dictionaries.
     /// Equal visual inputs produce the same identity across frames, so the
@@ -668,11 +802,13 @@ struct SnapshotRenderContext {
     init (viewState: FrameViewState, snapshot: TerminalSnapshot) {
         self.init(viewState: viewState, style: snapshot.style,
                   nativeColors: snapshot.nativeColors(for: viewState.appearance),
-                  cols: snapshot.cols)
+                  cols: snapshot.cols, rows: snapshot.rowCount,
+                  searchMatchRows: snapshot.searchMatchRows,
+                  searchMatchFirstRow: snapshot.firstRow)
     }
 
     init (viewState: FrameViewState, style: SnapshotStyle, ansiColors: [Color],
-          cols: Int) {
+          cols: Int, rows: Int) {
         let appearance = viewState.appearance
         self.init(
             viewState: viewState,
@@ -684,12 +820,17 @@ struct SnapshotRenderContext {
                 selectedTextForegroundColor: appearance.selectedTextForegroundColor.nativeColor,
                 caretColor: appearance.caretColor.nativeColor,
                 caretTextColor: appearance.caretTextColor.nativeColor,
-                ansiColors: ansiColors.map(TTColor.make(color:))),
-            cols: cols)
+                linkColor: appearance.linkColor?.nativeColor,
+                linkUnderlineColor: appearance.linkUnderlineColor?.nativeColor,
+                ansiColors: ansiColors.map(TTColor.make(color:)),
+                searchMatchBackgroundColor: appearance.searchMatchBackgroundColor?.nativeColor,
+                searchMatchForegroundColor: appearance.searchMatchForegroundColor?.nativeColor),
+            cols: cols, rows: rows)
     }
 
     private init (viewState: FrameViewState, style: SnapshotStyle,
-                  nativeColors: SnapshotNativeColors, cols: Int) {
+                  nativeColors: SnapshotNativeColors, cols: Int, rows: Int,
+                  searchMatchRows: [[Range<Int>]] = [], searchMatchFirstRow: Int = 0) {
         fonts = viewState.fonts
         cellDimension = viewState.cellDimension
         viewBounds = viewState.viewBounds
@@ -698,6 +839,7 @@ struct SnapshotRenderContext {
         cursorHasFocus = viewState.cursorHasFocus
         imageScale = viewState.imageScale
         metalBufferingMode = viewState.metalBufferingMode
+        metalTextBlending = viewState.metalTextBlending
         antiAliasCustomBlockGlyphs = viewState.antiAliasCustomBlockGlyphs
         effectiveForegroundColor = nativeColors.effectiveForegroundColor
         effectiveBackgroundColor = nativeColors.effectiveBackgroundColor
@@ -705,23 +847,48 @@ struct SnapshotRenderContext {
         selectedTextForegroundColor = nativeColors.selectedTextForegroundColor
         caretColor = nativeColors.caretColor
         caretTextColor = nativeColors.caretTextColor
+        linkColor = nativeColors.linkColor
+        linkUnderlineColor = nativeColors.linkUnderlineColor
         ansiColors = nativeColors.ansiColors
         selection = SnapshotSelectionResolver(style: style, cols: cols)
         textBlinkVisible = style.textBlinkVisible
         linkHighlightRange = style.linkHighlightRange
         linkHighlightMode = style.linkHighlightMode
         commandActive = style.commandActive
+        enableOsc8Hyperlinks = style.enableOsc8Hyperlinks
         customBlockGlyphs = viewState.customBlockGlyphs
         useBrightColors = viewState.useBrightColors
+        collapseBrightColorsToBase = viewState.collapseBrightColorsToBase
+        minimumContrastRatio = viewState.minimumContrastRatio
+        let defaultBackgroundAlpha = effectiveBackgroundColor.cgColor.alpha
+        if viewState.translucentCellBackgrounds && defaultBackgroundAlpha < 1 {
+            translucentCellBackgroundAlpha = defaultBackgroundAlpha
+            selectionFillColor = compositedColor(selectedTextBackgroundColor,
+                                                 over: effectiveBackgroundColor)
+            if let matchColor = nativeColors.searchMatchBackgroundColor {
+                searchMatchFillColor = compositedColor(matchColor, over: effectiveBackgroundColor)
+            } else {
+                searchMatchFillColor = nil
+            }
+        } else {
+            translucentCellBackgroundAlpha = nil
+            selectionFillColor = selectedTextBackgroundColor
+            searchMatchFillColor = nativeColors.searchMatchBackgroundColor
+        }
+        searchMatchForegroundColor = nativeColors.searchMatchForegroundColor
+        self.searchMatchRows = searchMatchFillColor == nil ? [] : searchMatchRows
+        self.searchMatchFirstRow = searchMatchFirstRow
         bidiHostPolicy = viewState.bidiHostPolicy
         glyphFallbackProvider = viewState.glyphFallbackProvider
         self.cols = cols
+        self.rows = rows
 
         var identityHasher = Hasher()
         identityHasher.combine(fonts.normal.hash)
         identityHasher.combine(fonts.bold.hash)
         identityHasher.combine(fonts.italic.hash)
         identityHasher.combine(fonts.boldItalic.hash)
+        identityHasher.combine(fonts.cascadeSignature)
         identityHasher.combine(glyphFallbackProvider?.cacheIdentity ?? 0)
         identityHasher.combine(effectiveForegroundColor.hash)
         identityHasher.combine(effectiveBackgroundColor.hash)
@@ -729,11 +896,41 @@ struct SnapshotRenderContext {
         identityHasher.combine(selectedTextForegroundColor.hash)
         identityHasher.combine(caretColor.hash)
         identityHasher.combine(caretTextColor.hash)
+        identityHasher.combine(linkColor?.hash)
+        identityHasher.combine(linkUnderlineColor?.hash)
+        identityHasher.combine(searchMatchFillColor?.hash)
+        identityHasher.combine(searchMatchForegroundColor?.hash)
         for color in self.ansiColors {
             identityHasher.combine(color.hash)
         }
         identityHasher.combine(useBrightColors)
+        identityHasher.combine(collapseBrightColorsToBase)
+        identityHasher.combine(minimumContrastRatio)
+        identityHasher.combine(translucentCellBackgroundAlpha)
         identity = UInt64(bitPattern: Int64(identityHasher.finalize()))
+    }
+
+    /// The colors that a highlighted cell gets in place of its own.
+    /// A nil `foreground` keeps the cell's text color.
+    @inline(__always)
+    func highlightColors (_ highlight: CellHighlight) -> (fill: TTColor, foreground: TTColor?)? {
+        switch highlight {
+        case .none:
+            return nil
+        case .selection:
+            return (selectionFillColor, selectedTextForegroundColor)
+        case .searchMatch:
+            return searchMatchFillColor.map { ($0, searchMatchForegroundColor) }
+        }
+    }
+
+    /// The search match columns of the buffer row `absoluteRow`, in ascending
+    /// order. Empty for a row with no match.
+    @inline(__always)
+    func searchMatchColumns (forRow absoluteRow: Int) -> [Range<Int>] {
+        let index = absoluteRow - searchMatchFirstRow
+        guard index >= 0, index < searchMatchRows.count else { return [] }
+        return searchMatchRows[index]
     }
 
     /// ``CellGeometry/baselineOffset(normalFont:cellHeight:)`` for the fonts and
@@ -754,6 +951,13 @@ struct SnapshotRenderContext {
 /// the snapshot renderers do this arithmetic on their own threads, from the
 /// fonts and cell dimensions captured for the frame.
 enum CellGeometry {
+    /// Snap after the full drawing transform: a caret's local origin and a
+    /// double-height row can both carry a fractional device-pixel translation.
+    static func pixelAlignedGlyphOrigin(_ point: CGPoint, in context: CGContext) -> CGPoint {
+        let device = context.convertToDeviceSpace(point)
+        return context.convertToUserSpace(CGPoint(x: device.x.rounded(), y: device.y.rounded()))
+    }
+
     /// Distance from the bottom of a cell to the glyph baseline.
     ///
     /// ``TerminalView/lineSpacing`` makes the cell taller than the font's
@@ -880,6 +1084,19 @@ struct GlyphSlotFit {
         return GlyphSlotFit(dx: dxPixels / renderingScale,
                             dy: dyPixels / renderingScale,
                             scale: scale)
+    }
+
+    /// Shrinks a glyph that CoreText substituted from a fallback font when its
+    /// advance is wider than the single cell it occupies. U+FB03 `ﬃ` from
+    /// Lucida Grande is about 1.6 cells wide under Menlo and would otherwise
+    /// paint over the next cell. The scale is anchored at the pen origin, so
+    /// the glyph keeps its baseline and cell edge. Glyphs that fit are left
+    /// untouched.
+    static func fitFallbackToCell (metrics: GlyphMetrics, cellWidth: CGFloat,
+                                   renderingScale: CGFloat) -> GlyphSlotFit {
+        let slotWidth = cellWidth * renderingScale
+        guard slotWidth > 0, metrics.horizontalAdvance > slotWidth else { return .identity }
+        return GlyphSlotFit(scale: slotWidth / metrics.horizontalAdvance)
     }
 
     /// Internal tuning knob for the one-column icon-height limit; 1.0 leaves
@@ -1030,17 +1247,6 @@ struct GlyphMetrics {
 
 private let terminalFramePresentedHandler = LockedVoidCallback()
 
-/// The current terminal grid size.
-public struct TerminalDimensions: Sendable, Equatable {
-    public let cols: Int
-    public let rows: Int
-
-    public init(cols: Int, rows: Int) {
-        self.cols = cols
-        self.rows = rows
-    }
-}
-
 /// A copied row from the visible terminal region.
 public struct TerminalVisibleRowSnapshot: Sendable, Equatable {
     public let row: Int
@@ -1073,6 +1279,28 @@ public struct TerminalViewStateSnapshot: Sendable {
     public let cursorStyle: CursorStyle
     public let ansi256PaletteStrategy: Ansi256PaletteStrategy
     public let visibleRows: [TerminalVisibleRowSnapshot]
+
+    public init(
+        dimensions: TerminalDimensions,
+        cursor: Position,
+        viewportRow: Int,
+        bracketedPasteMode: Bool,
+        currentBidiState: BidiPresentationState,
+        bidiArrowKeySwap: Bool,
+        cursorStyle: CursorStyle,
+        ansi256PaletteStrategy: Ansi256PaletteStrategy,
+        visibleRows: [TerminalVisibleRowSnapshot]
+    ) {
+        self.dimensions = dimensions
+        self.cursor = cursor
+        self.viewportRow = viewportRow
+        self.bracketedPasteMode = bracketedPasteMode
+        self.currentBidiState = currentBidiState
+        self.bidiArrowKeySwap = bidiArrowKeySwap
+        self.cursorStyle = cursorStyle
+        self.ansi256PaletteStrategy = ansi256PaletteStrategy
+        self.visibleRows = visibleRows
+    }
 }
 
 /// Delivers input to one main-actor sink in FIFO order.
@@ -1251,6 +1479,23 @@ struct TerminalViewCrossThreadState: Sendable {
     var cachedCellPixelSize: (width: Int, height: Int)?
     var cachedNativeColors: (foreground: Color, background: Color)?
     var scrolledDirty = false
+    /// The scroll position at the last end of synchronized output, waiting
+    /// for `applyPendingViewUpdates`.
+    var pendingSyncEndScrollPosition: Double?
+    /// The last cursor style the terminal set, waiting for
+    /// `applyPendingViewUpdates`.
+    var pendingCursorStyle: CursorStyle?
+    /// The last cursor color the terminal set (OSC 12) or reset (OSC 112),
+    /// waiting for `applyPendingViewUpdates`.
+    var pendingCursorColor: PendingCursorColor?
+}
+
+/// A cursor color change that waits for the main actor.
+enum PendingCursorColor: Sendable {
+    /// Use this color.
+    case color(Color)
+    /// Use the view's default cursor color.
+    case reset
 }
 
 final class AppleKittyClipboardBridge: Sendable {
@@ -1446,6 +1691,7 @@ extension TerminalView {
         let signal = frameSignal
         let diagnosticsState = diagnosticsState
         let crossThreadState = crossThreadState
+        let outputGeneration = outputGeneration
         feedSender.configure(
             feedBytes: { bytes in
                 signal.markDirty()
@@ -1456,6 +1702,7 @@ extension TerminalView {
                     diagnostics.bytesFed += bytes.count
                     diagnostics.batches += 1
                 }
+                outputGeneration.withLock { $0 &+= 1 }
                 signal.markDirty()
                 TerminalView.sampleEchoLatencyIfDue(crossThreadState)
             },
@@ -1466,6 +1713,7 @@ extension TerminalView {
                     diagnostics.bytesFed += text.utf8.count
                     diagnostics.batches += 1
                 }
+                outputGeneration.withLock { $0 &+= 1 }
                 signal.markDirty()
                 TerminalView.sampleEchoLatencyIfDue(crossThreadState)
             })
@@ -1570,7 +1818,12 @@ extension TerminalView {
     /// Defaults to `true` (standard macOS font smoothing).
     @objc open var fontSmoothing: Bool {
         get { _fontSmoothing }
-        set { _fontSmoothing = newValue }
+        set {
+            guard _fontSmoothing != newValue else { return }
+            _fontSmoothing = newValue
+            withTerminal { $0.updateFullScreen() }
+            frameDriver.markDirty()
+        }
     }
 #endif
 
@@ -1594,6 +1847,7 @@ extension TerminalView {
         self.urlAttributes = [:]
         self.colors = Array(repeating: nil, count: 256)
         self.trueColors = [:]
+        coreGraphicsRenderCache.clearLines()
     }
     
     // This is invoked when the font changes to recompute state
@@ -1601,18 +1855,39 @@ extension TerminalView {
     {
         resetCaches()
         self.cellDimension = computeFontDimensions ()
+        applyCellDimensionChange()
+    }
+
+    /// Applies a new `cellDimension` to the terminal and the screen.
+    ///
+    /// Used by `resetFont` and `remeasureCellDimensionIfBackingScaleChanged`.
+    /// It goes through `processSizeChange`, not `resize(cols:rows:)`: the
+    /// soft reset in `resize(cols:rows:)` would clear the modes, scroll region
+    /// and attributes of the program that is running. `processSizeChange`
+    /// also uses `getEffectiveWidth`, so the scroller width is not counted as
+    /// columns, and zooming in and back out does not drift the column count.
+    func applyCellDimensionChange ()
+    {
         refreshCachedViewState()
         if (frame.width > 0) && (frame.height > 0) {
-            // Use getEffectiveWidth so the scroller's reserved width is taken
-            // into account, matching processSizeChange(). Computing columns from
-            // the raw frame width here would over-count by the scroller width,
-            // so zooming the font in and back out would drift the column count.
-            let newCols = Int(getEffectiveWidth(size: frame.size) / cellDimension.width)
-            let newRows = Int(frame.height / cellDimension.height)
-            resize(cols: newCols, rows: newRows)
+            processSizeChange(newSize: frame.size)
+            // The renderers draw from the frame snapshot. If the grid keeps
+            // the same row and column counts, a size change leaves no dirty
+            // rows; request a full frame after the snapshot has the new cell
+            // geometry.
+            withTerminal { $0.updateFullScreen() }
+            // A live resize may have queued counts measured with the old cell
+            // size (or a frame may already be applying them), and the next
+            // frame would restore them over the ones just set. Queue the
+            // corrected counts in their place; if they match, the frame only
+            // updates the pixel geometry.
+            queueSizeChange(newSize: frame.size)
         }
+        // `needsDisplay` alone repaints the previous snapshot, and the GPU
+        // renderers ignore it. Mark the frame driver so a frame with the new
+        // cell geometry is drawn even when the terminal is idle.
+        invalidateTerminalContents()
         updateCaretView()
-        
         #if os(macOS)
         needsDisplay = true
         #else
@@ -1632,8 +1907,21 @@ extension TerminalView {
         #endif
     }
     
-    /// The frame used by the caretView
+    /// The frame of the cell under the cursor, in view coordinates.
+    ///
+    /// With Core Graphics, it is the frame of the caret view, at the cursor
+    /// that the last frame drew. With Metal, the renderer draws the cursor and
+    /// does not move the caret view. Then SwiftTerm calculates the frame from
+    /// the terminal's cursor.
+    ///
+    /// You can read this property in a delegate callback that holds the
+    /// terminal lock.
     public var caretFrame: CGRect {
+#if canImport(MetalKit)
+        if isUsingMetalRenderer, let rect = liveCaretRect() {
+            return rect
+        }
+#endif
         return caretView?.frame ?? CGRect.zero
     }
     
@@ -1701,6 +1989,12 @@ extension TerminalView {
         #endif
     }
 
+    /// Whether the backspace key sends BS (^H) instead of DEL: the host set
+    /// `backspaceSendsControlH`, or the application set DECBKM.
+    var backspaceKeySendsControlH: Bool {
+        backspaceSendsControlH || withTerminal { $0.backarrowKeyMode }
+    }
+
     /// Runs `body` while holding the terminal lock.
     ///
     /// The closure must not call another API that synchronously acquires the
@@ -1719,6 +2013,41 @@ extension TerminalView {
     /// Returns the current terminal grid size as a copied value.
     public nonisolated var terminalDimensions: TerminalDimensions {
         renderOwner.dimensions()
+    }
+
+    /// Answer DECRQCRA (Request Checksum of Rectangular Area) with the real
+    /// checksum of the screen contents.
+    ///
+    /// An application in the terminal can use DECRQCRA to read back the screen
+    /// text, so this is a screen-scraping channel. The default is true in debug
+    /// builds and false in release builds. See
+    /// ``TerminalOptions/enableRectangularAreaChecksum``.
+    public var enableRectangularAreaChecksum: Bool {
+        get { withTerminal { $0.enableRectangularAreaChecksum } }
+        set { withTerminal { $0.enableRectangularAreaChecksum = newValue } }
+    }
+
+    /// Accept OSC 8 hyperlinks. The default is true.
+    /// Changes also apply to links already in the terminal buffer.
+    /// Implicit URL and path detection remain available when this is false.
+    public var enableOsc8Hyperlinks: Bool {
+        get { withTerminal { $0.enableOsc8Hyperlinks } }
+        set {
+            let changed = withTerminal { terminal -> Bool in
+                guard terminal.enableOsc8Hyperlinks != newValue else { return false }
+                terminal.enableOsc8Hyperlinks = newValue
+                return true
+            }
+            guard changed else { return }
+            linkHighlightRange = nil
+#if os(macOS)
+            removePreviewUrl()
+#endif
+            frameDriver.markDirty()
+#if os(macOS)
+            refreshPointer()
+#endif
+        }
     }
 
     /// The kitty keyboard protocol flags the running application has enabled, as a copied value.
@@ -1777,6 +2106,35 @@ extension TerminalView {
         withTerminal { $0.linkWithRowTexts(at: location, mode: mode) }
     }
 
+    /// Copies input modes and dimensions without copying any rows.
+    ///
+    /// Safe to call from any thread, but not from a terminal delegate callback
+    /// that already holds the terminal lock.
+    /// Returns nil when no terminal session is attached.
+    public nonisolated func terminalInputStateSnapshot() -> TerminalInputStateSnapshot? {
+        renderOwner.inputStateSnapshot()
+    }
+
+    /// Copies a region of a buffer, with its palette and the input state, in
+    /// one transaction.
+    ///
+    /// Safe to call from any thread, but not from a terminal delegate callback
+    /// that already holds the terminal lock.
+    ///
+    /// `region` selects the rows; ``TerminalContentRegion/all`` copies every
+    /// retained row. `buffer` selects the normal or alternate buffer
+    /// regardless of which one is displayed. The snapshot is useful for inspection, text capture and
+    /// re-encoding as ANSI through ``TerminalContentSnapshot/ansiRepresentation()``.
+    /// It does not include images or hyperlinks.
+    /// Returns nil when no terminal session is attached. The returned values
+    /// remain valid after later feeds, resizes, scrolls, and history trimming.
+    public nonisolated func terminalContentSnapshot(
+        region: TerminalContentRegion,
+        buffer: Terminal.BufferKind = .active
+    ) -> TerminalContentSnapshot? {
+        renderOwner.contentSnapshot(region: region, buffer: buffer)
+    }
+
     /// Copies terminal buffer contents without exposing the mutable terminal.
     public nonisolated func getBufferAsData(
         kind: Terminal.BufferKind = .active,
@@ -1788,17 +2146,19 @@ extension TerminalView {
     /// Observes copied OSC sequences as the view's terminal encounters them,
     /// without changing how the view handles them.
     ///
-    /// This forwards to ``Terminal/observeOscEvents(_:)`` on the terminal the
-    /// view owns, so a host can react to sequences the view does not surface
-    /// itself — desktop notifications sent with OSC 9, 99 or 777, for
-    /// instance — without access to the mutable terminal. Events are delivered
-    /// asynchronously on a private serial queue in encounter order. Retain the
-    /// returned token for as long as events are needed.
+    /// This forwards to ``Terminal/observeOscEvents(codes:_:)`` on the
+    /// terminal the view owns, so a host can react to sequences the view does
+    /// not surface itself — desktop notifications sent with OSC 9, 99 or 777,
+    /// for instance — without access to the mutable terminal. `codes` limits
+    /// the events to these OSC codes (nil observes every code). Events are
+    /// delivered asynchronously on a private serial queue in encounter order.
+    /// Retain the returned token for as long as events are needed.
     @MainActor
     public func observeOscEvents(
+        codes: Set<Int>? = nil,
         _ handler: @escaping @Sendable (TerminalOscEvent) -> Void
     ) -> TerminalOscObservation {
-        terminal.observeOscEvents(handler)
+        terminal.observeOscEvents(codes: codes, handler)
     }
 
     /// Records the light/dark preference represented by the current palette and optionally
@@ -1828,6 +2188,26 @@ extension TerminalView {
     /// Returns the closest primary semantic-prompt row below the viewport.
     public nonisolated func nextSemanticPromptRow() -> Int? {
         renderOwner.semanticPromptRow(searchingUpward: false)
+    }
+
+    /// Returns the buffer rows that hold the output of one OSC 133 command,
+    /// scrollback included.
+    ///
+    /// The range starts at the first row after the prompt that has output,
+    /// and ends at the last row before the next prompt that has output. Blank
+    /// lines between the two are part of the range. The command's input rows
+    /// and trailing blank lines are not.
+    ///
+    /// A host can use this to enable a "Select Command Output" command, and
+    /// ``selectSemanticCommandOutput(forPromptAt:)`` to do it.
+    ///
+    /// - Parameter promptRow: A buffer row that opens a primary prompt, as
+    ///   ``previousSemanticPromptRow()`` or ``nextSemanticPromptRow()`` return
+    ///   it. When nil, the newest command that has output is used.
+    /// - Returns: nil when `promptRow` does not open a primary prompt, when
+    ///   the command has no output, or while the alternate buffer is shown.
+    public nonisolated func semanticCommandOutputRows(forPromptAt promptRow: Int? = nil) -> ClosedRange<Int>? {
+        renderOwner.semanticCommandOutputRows(forPromptAt: promptRow)
     }
 
     /// Performs DECSTR through the normal parser feed path.
@@ -1946,8 +2326,13 @@ extension TerminalView {
         let newRows = Int (newSize.height / cellDimension.height)
         let newCols = Int (getEffectiveWidth (size: newSize) / cellDimension.width)
         let cellPixels = currentCellPixelSize()
+        // Counts queued before this, by a font change or a live resize, were
+        // measured on an older frame. A caller that wants a frame to apply
+        // counts after this queues them again (applyCellDimensionChange).
+        renderOwner.mailbox.dropQueuedSize()
         
         var didResize = false
+        var pixelsChanged = false
         withTerminal { terminal in
             if newCols != terminal.cols || newRows != terminal.rows {
                 selection.active = false
@@ -1959,9 +2344,11 @@ extension TerminalView {
                 search.invalidate ()
                 didResize = true
             } else {
+                let previous = terminal.pixelGeometry
                 terminal.updatePixelGeometry(
                     cellWidth: cellPixels.width,
                     cellHeight: cellPixels.height)
+                pixelsChanged = terminal.pixelGeometry != previous
             }
         }
         if didResize {
@@ -1969,6 +2356,13 @@ extension TerminalView {
             terminalDelegate?.sizeChanged (source: self, newCols: newCols, newRows: newRows)
             updateScroller()
             return true
+        }
+        if pixelsChanged {
+            // A font or line-spacing change can alter the cell pixels and keep
+            // the rows and columns. The host must still get the new size: for
+            // example, `LocalProcessTerminalView` sends `ws_xpixel` and
+            // `ws_ypixel` to the PTY from this callback.
+            terminalDelegate?.sizeChanged (source: self, newCols: newCols, newRows: newRows)
         }
         return false
     }
@@ -2046,6 +2440,21 @@ extension TerminalView {
     }
     
     // Computes the font dimensions once font.normal has been set
+    #if os(macOS)
+    /// The advance of "W" in `font`: the unsnapped cell width.
+    static func cellAdvance (of font: NSFont) -> CGFloat
+    {
+        // Look W up by character, not by glyph name: fonts whose glyphs are
+        // unnamed or named by CID (BIZ UDGothic, STHeiti, Songti) have no glyph
+        // named "W", and the name lookup returns .notdef, which is usually a
+        // full em wide and spreads the text across twice as many columns.
+        var characters: [UniChar] = [0x57]
+        var glyphs: [CGGlyph] = [0]
+        let glyph = CTFontGetGlyphsForCharacters (font, &characters, &glyphs, 1) ? NSGlyph (glyphs [0]) : font.glyph(withName: "W")
+        return font.advancement(forGlyph: glyph).width
+    }
+    #endif
+
     func computeFontDimensions () -> CellDimension
     {
         let lineAscent = CTFontGetAscent (fontSet.normal)
@@ -2064,17 +2473,47 @@ extension TerminalView {
         // let cellWidth = (0..<95).reduce(into: 0) { partialResult, idx in
         //     partialResult = max(partialResult, sizes[idx].width)
         // }
-        let glyph = fontSet.normal.glyph(withName: "W")
-        let cellWidth = fontSet.normal.advancement(forGlyph: glyph).width
+        let cellWidth = Self.cellAdvance(of: fontSet.normal)
         #else
         let fontAttributes = [NSAttributedString.Key.font: fontSet.normal]
         let cellWidth = "W".size(withAttributes: fontAttributes).width
         #endif
         // Snap to pixel grid to avoid sub-pixel seams between adjacent cells
         let scale = backingScaleFactor()
+        // Remembered so the grid can be re-snapped when the view moves to a
+        // screen with a different pixel density; see
+        // `remeasureCellDimensionIfBackingScaleChanged`.
+        cellDimensionBackingScale = scale
         let snappedWidth = (cellWidth * scale).rounded() / scale
         let snappedHeight = ceil(cellHeight * scale) / scale
         return CellDimension(width: max(1, snappedWidth), height: max(min(snappedHeight, 8192), 1))
+    }
+
+    /// Re-snaps the cell grid when the view's pixel density no longer matches
+    /// the one `computeFontDimensions` measured against.
+    ///
+    /// The cell width and height are snapped to the pixel grid of the screen
+    /// the view was on when the font was set. Without this, moving the window
+    /// to a screen with another backing scale (an external monitor to a
+    /// Retina laptop display, or back) kept drawing a grid snapped for the
+    /// old screen: cell edges fell between pixels, glyphs bled into their
+    /// neighbours and the column count no longer matched the width.
+    ///
+    /// Only runs while the view has a window: a detached view would measure
+    /// against `NSScreen.main`, so it keeps its grid until it is attached.
+    ///
+    /// Like `resetFont`, this uses `applyCellDimensionChange`, so the modes
+    /// that the running program set are kept. Returns whether the grid was
+    /// re-measured.
+    @discardableResult
+    func remeasureCellDimensionIfBackingScaleChanged () -> Bool
+    {
+        guard window != nil, cellDimension != nil, backingScaleFactor() != cellDimensionBackingScale else {
+            return false
+        }
+        cellDimension = computeFontDimensions()
+        applyCellDimensionChange()
+        return true
     }
 
     /// ``CellGeometry/baselineOffset(normalFont:cellHeight:)`` for this view's
@@ -2083,42 +2522,6 @@ extension TerminalView {
         let currentCellDimension: CellDimension? = cellDimension
         return CellGeometry.baselineOffset (normalFont: fontSet.normal,
                                             cellHeight: currentCellDimension?.height ?? 0)
-    }
-
-    /// Computes how to center `glyph` within its `columnWidth`-cell slot (and
-    /// scale it down if its ink overflows). Returns ``GlyphSlotFit/identity`` for
-    /// ordinary single-cell glyphs, so Latin text in a monospace font is rendered
-    /// exactly as before and the hot path stays untouched. Shared by the
-    /// CoreGraphics and Metal glyph renderers so they stay pixel-consistent.
-    func glyphSlotFit (font: CTFont, glyph: CGGlyph, columnWidth: Int) -> GlyphSlotFit
-    {
-        let currentCellDimension: CellDimension? = cellDimension
-        guard let currentCellDimension else { return .identity }
-        return GlyphSlotFit.calculate(font: font, glyph: glyph,
-                                      columnWidth: columnWidth,
-                                      cellDimension: currentCellDimension,
-                                      normalFont: fontSet.normal)
-    }
-
-    /// Policy-aware variant for host glyph-fallback runs: applies the run's
-    /// ``TerminalGlyphPlacementPolicy`` to one- and multi-column glyphs. Point
-    /// space, like the CoreGraphics draw path that calls it.
-    func glyphSlotFit (font: CTFont, glyph: CGGlyph, columnWidth: Int,
-                       policy: TerminalGlyphPlacementPolicy) -> GlyphSlotFit
-    {
-        let currentCellDimension: CellDimension? = cellDimension
-        guard let currentCellDimension else { return .identity }
-        let normalFont = fontSet.normal
-        let metrics = GlyphMetrics.measure(font: font, glyph: glyph)
-        let baselineFromBottom = CellGeometry.baselineOffset(
-            normalFont: normalFont, cellHeight: currentCellDimension.height)
-        return GlyphSlotFit.calculate(metrics: metrics,
-                                      policy: policy,
-                                      columnWidth: columnWidth,
-                                      cellDimension: currentCellDimension,
-                                      baselineFromBottom: baselineFromBottom,
-                                      iconHeight: CTFontGetAscent(normalFont),
-                                      renderingScale: 1)
     }
 
     func mapColor (color: Attribute.Color, isFg: Bool, isBold: Bool, useBrightColors: Bool = true) -> TTColor
@@ -2154,9 +2557,9 @@ extension TerminalView {
             // if high - bright colors are enabled we will represent bold text by using more intense colors
             // otherwise we will reduce colors but use bold fonts
             if useBrightColors {
-                midx = ansi < 7 ? (Int (ansi) + (isBold ? 8 : 0)) : Int (ansi)
+                midx = ansi < 8 ? (Int (ansi) + (isBold ? 8 : 0)) : Int (ansi)
             } else {
-                midx = ansi > 7 ? (Int (ansi) - 8) : Int(ansi)
+                midx = collapseBrightColorsToBase && ansi > 7 ? (Int (ansi) - 8) : Int(ansi)
             }
             if let c = colors [midx] {
                 return c
@@ -2418,6 +2821,9 @@ extension TerminalView {
         onMain { [weak self] in
             guard let self else { return }
             self.terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
+#if os(macOS)
+            self.refreshPointer()
+#endif
         }
     }
 
@@ -2476,16 +2882,63 @@ extension TerminalView {
                 ? 1
                 : Double(displayBuffer.yDisp) / Double(maxScrollback)
         }
-        onMain { [weak self] in
-            guard let self else { return }
-            self.updateScroller()
-            self.frameDriver.markDirty()
-            self.terminalDelegate?.scrolled(source: self, position: position)
+        // A program that wraps each frame in 2026 ends it thousands of times
+        // a second. Record only the latest position: the frame driver applies
+        // it once, at its next tick (applyPendingViewUpdates).
+        crossThreadState.withLock { $0.pendingSyncEndScrollPosition = position }
+        frameSignal.requestViewUpdate()
+    }
+
+    /// Applies the changes the parse thread recorded for the main actor since
+    /// the last call. The frame driver calls this before it draws.
+    func applyPendingViewUpdates ()
+    {
+        let (position, cursorStyle, cursorColor) = crossThreadState.withLock { state in
+            let pending = (state.pendingSyncEndScrollPosition, state.pendingCursorStyle,
+                           state.pendingCursorColor)
+            state.pendingSyncEndScrollPosition = nil
+            state.pendingCursorStyle = nil
+            state.pendingCursorColor = nil
+            return pending
+        }
+        if let cursorStyle {
+            caretView?.style = cursorStyle
+            updateCaretView()
+        }
+        switch cursorColor {
+        case .color(let color):
+            cursorColorIsDefault = false
+            caretColor = TTColor.make(color: color)
+        case .reset:
+            if let caretView {
+                cursorColorIsDefault = true
+                caretView.caretColor = caretView.defaultCaretColor
+            }
+        case nil:
+            break
+        }
+        if let position {
+            updateScroller()
+            terminalDelegate?.scrolled(source: self, position: position)
         }
     }
 
     public nonisolated func setBackgroundColor(source: Terminal, color: Color) {
         let nativeColor = TTColor.make(color: color)
+#if !os(macOS)
+        // Native setters already run on the main thread. Apply their callback
+        // before settingBg is reset, so an RGB-only echo cannot replace .clear.
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.setNativeBackgroundColorFromTerminal(nativeColor)
+            }
+            // The callback can hold the terminal lock. Refresh colors later.
+            onMain { [weak self] in
+                self?.colorsChangedOnMain()
+            }
+            return
+        }
+#endif
         onMain { [weak self] in
             guard let self else { return }
             self.setNativeBackgroundColorFromTerminal(nativeColor)
@@ -2502,30 +2955,14 @@ extension TerminalView {
         }
     }
     
-    /// Sets the color for the cursor block, and the text when it is under that cursor in block mode
-    public func setCursorColor(source: Terminal, color: Color?, textColor: Color?) {
-        let nativeColor = color.map { TTColor.make(color: $0) }
-        let nativeTextColor = textColor.map { TTColor.make(color: $0) }
-        onMain { [weak self] in
-            guard let self else { return }
-            if let nativeColor {
-                self.cursorColorIsDefault = false
-                self.caretColor = nativeColor
-            } else if let caretView = self.caretView {
-                self.cursorColorIsDefault = true
-                caretView.caretColor = caretView.defaultCaretColor
-            }
-            if let nativeTextColor {
-                self.cursorTextColorIsDefault = false
-                self.caretTextColor = nativeTextColor
-            } else if let caretView = self.caretView {
-                self.cursorTextColorIsDefault = true
-                caretView.caretTextColor = caretView.defaultCaretTextColor
-            }
-#if canImport(MetalKit) && os(macOS)
-            self.frameDriver.markDirty()
-#endif
-        }
+    /// Implements TerminalDelegate's cursor color callback (OSC 12 / OSC 112).
+    public nonisolated func setCursorColor(source: Terminal, color: Color?) {
+        // Programs such as vim send OSC 112 many times a second. Record only
+        // the latest color: the frame driver applies it once, at its next
+        // tick (applyPendingViewUpdates), and draws after it.
+        let pending: PendingCursorColor = color.map { .color($0) } ?? .reset
+        crossThreadState.withLock { $0.pendingCursorColor = pending }
+        frameSignal.requestViewUpdate()
     }
 
     public nonisolated func getColors (source: Terminal) -> (foreground: Color, background: Color)
@@ -2537,10 +2974,78 @@ extension TerminalView {
     {
         let capturedTitle = title
         let capturedBody = body
-        onMain {
-            let _ = capturedTitle
-            let _ = capturedBody
+        onMain { [weak self] in
+            guard let self, self.uiShutdownState == .active else { return }
+            self.terminalDelegate?.notification(source: self, title: capturedTitle, body: capturedBody)
         }
+    }
+
+    // MARK: Progress reports (OSC 9;4)
+
+    /// Applies a report to the bar and tells the host.
+    ///
+    /// Nothing reaches the host once the view is closing: a report the parser
+    /// queued before ``updateUiClosed()``, or one the process writes after it,
+    /// would land after the removal the close sent and leave the host busy for
+    /// a session that is gone. A removal is passed on only while a report is
+    /// live, so the host hears each report end once, and never an end it did
+    /// not hear start: some shell integrations send `9;4;0` at every prompt.
+    @MainActor
+    func handleProgressReport(_ report: Terminal.ProgressReport) {
+        guard uiShutdownState == .active else { return }
+        if report.state == .remove {
+            let wasLive = currentProgressReport != nil
+            clearProgressReport()
+            guard wasLive else { return }
+        } else {
+            currentProgressReport = report
+            progressBarView?.apply(state: report.state, progress: report.progress)
+            resetProgressReportTimer()
+        }
+        terminalDelegate?.progressReport(source: self, report: report)
+    }
+
+    /// Ends the live OSC 9;4 report, and tells the host with a removal.
+    /// Nothing happens when no report is live.
+    ///
+    /// The view calls it when the silence timer runs out, and
+    /// ``LocalProcessTerminalView`` calls it when its process exits. A host
+    /// that runs its own session, an SSH connection or its own
+    /// ``LocalProcess``, calls it when that session ends, since a program
+    /// that goes away mid-report never sends its removal.
+    ///
+    /// It also works while ``updateUiClosed()`` waits for the GPU to finish,
+    /// so a host is not left busy until that close is retried.
+    @MainActor
+    public func endProgressReport() {
+        guard uiShutdownState != .stopped, currentProgressReport != nil else { return }
+        clearProgressReport()
+        terminalDelegate?.progressReport(source: self, report: Terminal.ProgressReport(state: .remove, progress: nil))
+    }
+
+    @MainActor
+    func clearProgressReport() {
+        cancelProgressReportTimer()
+        currentProgressReport = nil
+        progressBarView?.apply(state: .remove, progress: nil)
+    }
+
+    /// Clears the report while the view is stopping, and says whether the host
+    /// is owed its removal. ``updateUiClosed()`` sends it once the view has
+    /// stopped, so a host that closes the session when it hears the removal
+    /// finds the teardown finished, and its own ``updateUiClosed()`` returns
+    /// at once.
+    @MainActor
+    func shutdownProgressReport() -> Bool {
+        let owed = currentProgressReport != nil
+        clearProgressReport()
+        return owed
+    }
+
+    /// The removal owed for a report that was live when the view closed.
+    @MainActor
+    func reportClosedProgressRemoval() {
+        terminalDelegate?.progressReport(source: self, report: Terminal.ProgressReport(state: .remove, progress: nil))
     }
     
     //
@@ -2569,7 +3074,7 @@ extension TerminalView {
         
         var useBoldForBrightColor: Bool = false
         // if high - bright colors are disabled in settings we will use bold font instead
-        if case .ansi256(let code) = fg, code > 7, !useBrightColors {
+        if case .ansi256(let code) = fg, code > 7, !useBrightColors, collapseBrightColorsToBase {
             useBoldForBrightColor = true
         }
         var tf: TTFont
@@ -2593,6 +3098,7 @@ extension TerminalView {
         if flags.contains (.dim) {
             fgColor = fgColor.dimmedColor (towards: bgColor)
         }
+        fgColor = fgColor.withContrast (atLeast: minimumContrastRatio, against: bgColor)
         var nsattr: [NSAttributedString.Key:Any] = [
             .font: tf,
             .foregroundColor: fgColor,
@@ -2600,7 +3106,7 @@ extension TerminalView {
         ]
         if flags.contains (.underline) {
             let underlineColor = attribute.underlineColor.map {
-                mapColor(color: $0, isFg: true, isBold: isBold, useBrightColors: useBrightColors)
+                mapColor(color: $0, isFg: true, isBold: false, useBrightColors: useBrightColors)
             } ?? fgColor
             let underlineVariant = attribute.underlineStyle == .none ? .single : attribute.underlineStyle
             nsattr [.underlineColor] = underlineColor
@@ -2614,7 +3120,7 @@ extension TerminalView {
 
         if withUrl {
             nsattr [.underlineStyle] = NSUnderlineStyle.single.rawValue
-            nsattr [.underlineColor] = fgColor
+            nsattr [.underlineColor] = linkUnderlineColor ?? fgColor
             nsattr [SwiftTermUnderlineStyleKey] = Int(UnderlineStyle.dashed.rawValue)
 
             // Add to cache; truecolor attributes are unbounded, so cap it
@@ -2635,43 +3141,6 @@ extension TerminalView {
 
 
 
-    nonisolated private func kittyImageFromRgba(bytes: [UInt8], width: Int, height: Int) -> TTImage? {
-        let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue:
-            CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.last.rawValue)
-        let data = Data(bytes)
-        guard let providerRef = CGDataProvider(data: data as CFData) else {
-            return nil
-        }
-        guard let cgimage = CGImage(width: width,
-                                    height: height,
-                                    bitsPerComponent: 8,
-                                    bitsPerPixel: 32,
-                                    bytesPerRow: width * 4,
-                                    space: rgbColorSpace,
-                                    bitmapInfo: bitmapInfo,
-                                    provider: providerRef,
-                                    decode: nil,
-                                    shouldInterpolate: true,
-                                    intent: .defaultIntent) else {
-            return nil
-        }
-        return TTImage(cgImage: cgimage, size: CGSize(width: width, height: height))
-    }
-
-    private func kittyAspectFitRect(imageSize: CGSize, in rect: CGRect) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0, rect.width > 0, rect.height > 0 else {
-            return rect
-        }
-        let scale = min(rect.width / imageSize.width, rect.height / imageSize.height)
-        let width = imageSize.width * scale
-        let height = imageSize.height * scale
-        return CGRect(x: rect.origin.x + (rect.width - width) / 2,
-                      y: rect.origin.y + (rect.height - height) / 2,
-                      width: width,
-                      height: height)
-    }
-    
     //
     // Helper used by buildAttributedString to construct segments.
     //
@@ -2682,8 +3151,7 @@ extension TerminalView {
         private var characterCount: Int = 0
         private var utf16ToCellOrdinal: [Int] = []
         private var cellCount: Int = 0
-        private var utf16IsCellIdentity = true
-        
+
         init(column: Int, columnWidth: Int) {
             self.column = column
             self.columnWidth = columnWidth
@@ -2714,9 +3182,6 @@ extension TerminalView {
             characterCount += 1
             for length in cellUTF16Lengths {
                 let units = max(1, length)
-                if units != 1 {
-                    utf16IsCellIdentity = false
-                }
                 for _ in 0..<units {
                     utf16ToCellOrdinal.append(cellCount)
                 }
@@ -2728,7 +3193,7 @@ extension TerminalView {
             guard !isEmpty else {
                 return nil
             }
-            return ViewLineSegment(column: column, columnWidth: columnWidth, characterCount: characterCount, attributedString: attributedString, utf16ToCellOrdinal: utf16ToCellOrdinal, utf16IsCellIdentity: utf16IsCellIdentity)
+            return ViewLineSegment(column: column, columnWidth: columnWidth, characterCount: characterCount, attributedString: attributedString, utf16ToCellOrdinal: utf16ToCellOrdinal)
         }
     }
     
@@ -2760,13 +3225,15 @@ extension TerminalView {
             selectionActive: selection?.active == true,
             selectionStart: selection?.start ?? Position(col: 0, row: 0),
             selectionEnd: selection?.end ?? Position(col: 0, row: 0),
+            selectionIsBlock: selection?.isBlock == true,
             linkHighlightRange: linkHighlightRange,
             linkHighlightMode: linkHighlightMode,
             commandActive: commandActive,
             textBlinkVisible: textBlinkVisible)
         let context = SnapshotRenderContext(viewState: FrameViewState(view: self),
                                             style: liveStyle,
-                                            ansiColors: terminal.ansiColors, cols: cols)
+                                            ansiColors: terminal.ansiColors, cols: cols,
+                                            rows: terminal.rows)
         var result = textBuilder.buildAttributedString(row: snapshotRow, absoluteRow: row,
                                                        context: context)
         result.images = line.images
@@ -2776,8 +3243,10 @@ extension TerminalView {
     // "k=v:k2=v2;URL"
     func urlAndParamsFrom(payload: String) -> (String, [String:String])?
     {
-        let split = payload.split(separator: ";", maxSplits: Int.max, omittingEmptySubsequences: false)
-        if split.count > 1 {
+        // Only the first ";" is a separator: the URL itself can contain more.
+        let split = payload.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+        // An empty URI is not a link.
+        if split.count > 1 && !split[1].isEmpty {
             let pairs = split[0].split(separator: ":")
             var params: [String:String] = [:]
             for p in pairs {
@@ -2801,6 +3270,7 @@ extension TerminalView {
     func payloadStringLocked(at position: Position) -> String?
     {
         terminal.terminalLock.preconditionLocked()
+        guard terminal.enableOsc8Hyperlinks else { return nil }
         let buffer = terminal.displayBuffer
         guard position.row >= 0 && position.row < buffer.lines.count else {
             return nil
@@ -2904,14 +3374,14 @@ extension TerminalView {
     // that dictionary is parsed straight out of the remote-authored OSC 8
     // payload, and the app's structured channel must not share a keyspace
     // with it.
-    func linkForClick(at position: Position, hasCommandModifier: Bool) -> (link: String, params: [String:String], rowTexts: [String])?
+    func linkForClick(at position: Position, hasCommandModifier: Bool) -> (link: String, params: [String:String], rowTexts: [String], isExplicit: Bool)?
     {
         withTerminal { _ in
             linkForClickLocked(at: position, hasCommandModifier: hasCommandModifier)
         }
     }
 
-    func linkForClickLocked(at position: Position, hasCommandModifier: Bool) -> (link: String, params: [String:String], rowTexts: [String])?
+    func linkForClickLocked(at position: Position, hasCommandModifier: Bool) -> (link: String, params: [String:String], rowTexts: [String], isExplicit: Bool)?
     {
         terminal.terminalLock.preconditionLocked()
         let mode: Terminal.LinkLookupMode = implicitLinkCouldBeVisible(hasCommandModifier: hasCommandModifier)
@@ -2923,12 +3393,29 @@ extension TerminalView {
         guard linkVisibleForClick(match: match, hasCommandModifier: hasCommandModifier) else {
             return nil
         }
+        return resolvedLinkLocked(match: match, at: position)
+    }
+
+    /// The link at a buffer position, explicit or implicit. It ignores the
+    /// highlight mode, the hover state and the modifier keys.
+    func linkAtPositionLocked(_ position: Position) -> (link: String, params: [String:String], rowTexts: [String], isExplicit: Bool)?
+    {
+        terminal.terminalLock.preconditionLocked()
+        guard let match = terminal.linkMatch(at: .buffer(position), mode: .explicitAndImplicit) else {
+            return nil
+        }
+        return resolvedLinkLocked(match: match, at: position)
+    }
+
+    /// Gives the target and the OSC 8 parameters of a match.
+    func resolvedLinkLocked(match: Terminal.LinkMatch, at position: Position) -> (link: String, params: [String:String], rowTexts: [String], isExplicit: Bool)
+    {
         if match.isExplicit,
            let payload = payloadStringLocked(at: position),
            let (url, params) = urlAndParamsFrom(payload: payload) {
-            return (url, params, [])
+            return (url, params, [], true)
         }
-        return (match.text, [:], match.rowTexts)
+        return (match.text, [:], match.rowTexts, match.isExplicit)
     }
     
     /// Returns the selection range for the specified row, if any.
@@ -2941,7 +3428,113 @@ extension TerminalView {
     }
     
 
-    func drawRunAttributes(_ attributes: [NSAttributedString.Key : Any], glyphPositions positions: [CGPoint], in currentContext: CGContext) {
+}
+
+// MARK: - Core Graphics snapshot painter
+//
+// Everything below reads only the snapshot and `CoreGraphicsPaintHost`, so
+// that `TerminalView` and `TerminalRenderView` paint with the same code.
+extension CoreGraphicsPaintHost {
+    /// Computes how to center `glyph` within its `columnWidth`-cell slot (and
+    /// scale it down if its ink overflows). Returns ``GlyphSlotFit/identity`` for
+    /// ordinary single-cell glyphs, so Latin text in a monospace font is rendered
+    /// exactly as before and the hot path stays untouched. Shared by the
+    /// CoreGraphics and Metal glyph renderers so they stay pixel-consistent.
+    func glyphSlotFit (font: CTFont, glyph: CGGlyph, columnWidth: Int) -> GlyphSlotFit
+    {
+        let currentCellDimension: TerminalView.CellDimension? = cellDimension
+        guard let currentCellDimension else { return .identity }
+        return GlyphSlotFit.calculate(font: font, glyph: glyph,
+                                      columnWidth: columnWidth,
+                                      cellDimension: currentCellDimension,
+                                      normalFont: fontSet.normal)
+    }
+
+    /// ``GlyphSlotFit/fitFallbackToCell(metrics:cellWidth:renderingScale:)``
+    /// in point space, for the CoreGraphics draw path and the caret.
+    func fallbackGlyphFit (font: CTFont, glyph: CGGlyph) -> GlyphSlotFit
+    {
+        let currentCellDimension: TerminalView.CellDimension? = cellDimension
+        guard let currentCellDimension else { return .identity }
+        return GlyphSlotFit.fitFallbackToCell(metrics: GlyphMetrics.measure(font: font, glyph: glyph),
+                                              cellWidth: currentCellDimension.width,
+                                              renderingScale: 1)
+    }
+
+    /// True when `font` is one of the view's primary fonts (including an
+    /// un-cascaded primary face resolved from a styled face's cascade); false
+    /// for a font CoreText substituted from a fallback cascade.
+    func isPrimaryFont (_ font: CTFont) -> Bool
+    {
+        FontCascade.isPrimaryFace(
+            font,
+            normal: fontSet.normal as CTFont,
+            bold: fontSet.bold as CTFont,
+            italic: fontSet.italic as CTFont,
+            boldItalic: fontSet.boldItalic as CTFont,
+            unCascadedPrimaryFaces: fontSet.unCascadedPrimaryFaces)
+    }
+
+    /// Policy-aware variant for host glyph-fallback runs: applies the run's
+    /// ``TerminalGlyphPlacementPolicy`` to one- and multi-column glyphs. Point
+    /// space, like the CoreGraphics draw path that calls it.
+    func glyphSlotFit (font: CTFont, glyph: CGGlyph, columnWidth: Int,
+                       policy: TerminalGlyphPlacementPolicy) -> GlyphSlotFit
+    {
+        let currentCellDimension: TerminalView.CellDimension? = cellDimension
+        guard let currentCellDimension else { return .identity }
+        let normalFont = fontSet.normal
+        let metrics = GlyphMetrics.measure(font: font, glyph: glyph)
+        let baselineFromBottom = CellGeometry.baselineOffset(
+            normalFont: normalFont, cellHeight: currentCellDimension.height)
+        return GlyphSlotFit.calculate(metrics: metrics,
+                                      policy: policy,
+                                      columnWidth: columnWidth,
+                                      cellDimension: currentCellDimension,
+                                      baselineFromBottom: baselineFromBottom,
+                                      iconHeight: CTFontGetAscent(normalFont),
+                                      renderingScale: 1)
+    }
+
+    nonisolated private func kittyImageFromRgba(bytes: [UInt8], width: Int, height: Int) -> TTImage? {
+        let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue:
+            CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.last.rawValue)
+        let data = Data(bytes)
+        guard let providerRef = CGDataProvider(data: data as CFData) else {
+            return nil
+        }
+        guard let cgimage = CGImage(width: width,
+                                    height: height,
+                                    bitsPerComponent: 8,
+                                    bitsPerPixel: 32,
+                                    bytesPerRow: width * 4,
+                                    space: rgbColorSpace,
+                                    bitmapInfo: bitmapInfo,
+                                    provider: providerRef,
+                                    decode: nil,
+                                    shouldInterpolate: true,
+                                    intent: .defaultIntent) else {
+            return nil
+        }
+        return TTImage(cgImage: cgimage, size: CGSize(width: width, height: height))
+    }
+
+    private func kittyAspectFitRect(imageSize: CGSize, in rect: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, rect.width > 0, rect.height > 0 else {
+            return rect
+        }
+        let scale = min(rect.width / imageSize.width, rect.height / imageSize.height)
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        return CGRect(x: rect.origin.x + (rect.width - width) / 2,
+                      y: rect.origin.y + (rect.height - height) / 2,
+                      width: width,
+                      height: height)
+    }
+    
+    /// Draws underline and strikethrough: one `cellWidth` stroke per position.
+    func drawRunAttributes(_ attributes: [NSAttributedString.Key : Any], glyphPositions positions: [CGPoint], cellWidth: CGFloat, in currentContext: CGContext) {
         currentContext.saveGState()
 
         let scale = backingScaleFactor()
@@ -3016,7 +3609,7 @@ extension TerminalView {
 
             for p in positions {
                 let start = p.applying(.init(translationX: 0, y: underlinePosition))
-                let end = p.applying(.init(translationX: ceil(cellDimension.width), y: underlinePosition))
+                let end = p.applying(.init(translationX: cellWidth, y: underlinePosition))
                 switch underlineStyle {
                 case .none:
                     break
@@ -3024,7 +3617,7 @@ extension TerminalView {
                     strokePatternedLine(from: start, to: end, thickness: underlineThickness, style: .single)
                     let offset = underlineThickness + 1
                     let start2 = p.applying(.init(translationX: 0, y: underlinePosition - offset))
-                    let end2 = p.applying(.init(translationX: ceil(cellDimension.width), y: underlinePosition - offset))
+                    let end2 = p.applying(.init(translationX: cellWidth, y: underlinePosition - offset))
                     strokePatternedLine(from: start2, to: end2, thickness: underlineThickness, style: .single)
                 case .curly:
                     strokeWavyLine(from: start, to: end, thickness: underlineThickness)
@@ -3048,7 +3641,7 @@ extension TerminalView {
             for p in positions {
                 let path = TTBezierPath()
                 path.move(to: p.applying(.init(translationX: 0, y: strikePosition)))
-                path.addLine(to: p.applying(.init(translationX: ceil(cellDimension.width), y: strikePosition)))
+                path.addLine(to: p.applying(.init(translationX: cellWidth, y: strikePosition)))
                 path.lineWidth = strikeThickness
 
                 if strikeStyle.contains(.patternDash) {
@@ -3061,7 +3654,7 @@ extension TerminalView {
                     let path2 = TTBezierPath()
                     let offset = strikeThickness + 1
                     path2.move(to: p.applying(.init(translationX: 0, y: strikePosition - offset)))
-                    path2.addLine(to: p.applying(.init(translationX: ceil(cellDimension.width), y: strikePosition - offset)))
+                    path2.addLine(to: p.applying(.init(translationX: cellWidth, y: strikePosition - offset)))
                     path2.lineWidth = strikeThickness
                     if strikeStyle.contains(.patternDash) {
                         let pattern: [CGFloat] = [2.0]
@@ -3180,6 +3773,9 @@ extension TerminalView {
         case .doubledDown, .doubledTop: scaleY = scale * 2
         case .single, .doubleWidth: scaleY = scale
         }
+        let minThicknessPx = max(1, Int(round(scale)))
+        let lineWidthPx = max(minThicknessPx,
+                              Int(round(scale * fontSet.underlineThickness() * 1.35)))
         for item in items {
             let cellRect = CGRect(x: lineOrigin.x + CGFloat(item.column) * cellDimension.width,
                                   y: lineOrigin.y,
@@ -3190,7 +3786,8 @@ extension TerminalView {
                                    cellRect: cellRect,
                                    scaleX: scaleX,
                                    scaleY: scaleY,
-                                   color: item.foregroundColor.cgColor)
+                                   color: item.foregroundColor.cgColor,
+                                   lineWidthPx: lineWidthPx * (renderMode == .doubledDown || renderMode == .doubledTop ? 2 : 1))
         }
     }
 
@@ -3205,13 +3802,13 @@ extension TerminalView {
         // short to explain the stalls the baselines show.
         let drawInterval = Profiling.begin(.frameDraw)
         defer { drawInterval.end() }
-        diagnosticsState.withLock { $0.renders += 1 }
+        didDrawCoreGraphicsFrame()
 
         guard let viewState = captureFrameViewState() else { return }
         let kittyCellWidth = cellDimension.width
         let kittyCellHeight = cellDimension.height
         let kittyImageScale = getImageScale()
-        renderOwner.withSnapshotForDrawing(viewState: viewState) { snapshot, renderContext in
+        withSnapshotForDrawing(viewState: viewState) { snapshot, renderContext in
         let yOffset = renderContext.baselineOffset
         #if os(macOS)
         let renderBufferOffset = snapshot.yDisp
@@ -3240,16 +3837,22 @@ extension TerminalView {
         // full-screen redraw above, so the coalescing workaround's
         // semantics are unchanged for every other caller.
         let cellHeight = cellDimension.height
-        let viewportFirst = Int(contentOffset.y / cellHeight)
+        let viewportFirst = firstPaintedRow(snapshot: snapshot)
         let viewportLast = viewportFirst + Int(ceil(bounds.height / cellHeight))
-        let narrowed = TerminalView.partialRedrawRows(
-            dirtyRect: dirtyRect,
-            viewport: CGRect(
-                x: 0, y: contentOffset.y,
-                width: bounds.width, height: bounds.height
-            ),
-            cellHeight: cellHeight
-        )
+        // Only the scrolling terminal view narrows: its dirty rects are in
+        // content coordinates, which is what `partialRedrawRows` reads. A
+        // `TerminalRenderView` paints from its own top line and keeps the
+        // full redraw.
+        let narrowed = (self as? TerminalView).flatMap { view in
+            TerminalView.partialRedrawRows(
+                dirtyRect: dirtyRect,
+                viewport: CGRect(
+                    x: 0, y: view.contentOffset.y,
+                    width: bounds.width, height: bounds.height
+                ),
+                cellHeight: cellHeight
+            )
+        }
         let firstRow = narrowed?.lowerBound ?? viewportFirst
         let lastRow = narrowed.map { min($0.upperBound, viewportLast) } ?? viewportLast
         #else
@@ -3337,18 +3940,22 @@ extension TerminalView {
                     continue
                 }
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = kittyRenderImage(placement) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / offsetScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / offsetScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * kittyCellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * kittyCellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * kittyCellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * kittyCellHeight - offsetY))
-                guard rect.width > 0, rect.height > 0 else { continue }
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 context.saveGState()
                 context.clip(to: lineRect)
                 image.draw(in: rect)
@@ -3364,12 +3971,18 @@ extension TerminalView {
         // scroll region, line insert/delete) otherwise keeps stale glyphs/backgrounds.
         // Clear to transparent — not fill — so a translucent background is preserved.
         context.clear(dirtyRect)
+        if renderContext.translucentCellBackgroundAlpha != nil {
+            // Translucent cell backgrounds: the layer stays clear (see
+            // updateBackingLayerBackground) and the default background is
+            // painted here, so the explicit fills below can replace it.
+            context.setFillColor(coreGraphicsRenderCache.cgColor(for: renderContext.effectiveBackgroundColor))
+            context.fill(dirtyRect)
+        }
         #endif
 
+        // Rows can be negative: an external frame can use any increasing
+        // line numbering. `row(atAbsolute:)` skips rows outside the snapshot.
         for row in firstRow...lastRow {
-            if row < 0 {
-                continue
-            }
             guard let snapshotRow = snapshot.row(atAbsolute: row) else {
                 continue
             }
@@ -3472,6 +4085,7 @@ extension TerminalView {
                                 forKey: runAttributeKeys.underlineStyle) != nil
                                 || attrs.object(
                                     forKey: runAttributeKeys.strikethroughStyle) != nil,
+                            sourceCells: segment.cellOrdinals(in: CTRunGetStringRange(run)),
                             attributes: attrs)
                     }
                     return (segment, ctLine, runs)
@@ -3489,45 +4103,26 @@ extension TerminalView {
             context.setShouldAntialias(false)
             context.setLineCap(.square)
             context.setLineWidth(0)
+            if renderContext.translucentCellBackgroundAlpha != nil {
+                // Translucent cell backgrounds replace the default background
+                // painted above instead of compositing over it, so a cell ends
+                // at the alpha it carries. Selection fills arrive already
+                // composited over the default background.
+                context.setBlendMode(.copy)
+            }
 
             for prepared in preparedSegments {
-                var processedGlyphs = 0
                 for preparedRun in prepared.runs {
-                    let run = preparedRun.run
-                    let runGlyphsCount = CTRunGetGlyphCount(run)
-                    if runGlyphsCount == 0 {
-                        continue
-                    }
-                    let startColumn: Int
-                    let endColumn: Int
-                    if prepared.segment.utf16IsCellIdentity {
-                        // One UTF-16 unit per cell: glyph index arithmetic
-                        // yields the column span directly.
-                        startColumn = prepared.segment.column + (processedGlyphs * prepared.segment.columnWidth)
-                        endColumn = startColumn + (runGlyphsCount * prepared.segment.columnWidth)
-                    } else {
-                        // Span the columns of the cells this run's characters came
-                        // from: combining marks add glyphs but not columns.
-                        var runIndices = [CFIndex](repeating: 0, count: runGlyphsCount)
-                        CTRunGetStringIndices(run, CFRange(), &runIndices)
-                        var minOrdinal = Int.max
-                        var maxOrdinal = Int.min
-                        for index in runIndices {
-                            let ordinal = prepared.segment.cellOrdinal(forUTF16: index)
-                            minOrdinal = min(minOrdinal, ordinal)
-                            maxOrdinal = max(maxOrdinal, ordinal)
-                        }
-                        startColumn = prepared.segment.column + (minOrdinal * prepared.segment.columnWidth)
-                        endColumn = prepared.segment.column + ((maxOrdinal + 1) * prepared.segment.columnWidth)
-                    }
-                    processedGlyphs += runGlyphsCount
-
                     // Runs carrying the default background are not filled: the
                     // view's layer background already paints that color, and
                     // filling it again would double-composite when the
                     // background is translucent (backgroundOpacity < 1)
                     if preparedRun.hasExplicitBackground,
                        let backgroundColor = preparedRun.backgroundColor {
+                        let startColumn = prepared.segment.column
+                            + preparedRun.sourceCells.lowerBound * prepared.segment.columnWidth
+                        let endColumn = prepared.segment.column
+                            + preparedRun.sourceCells.upperBound * prepared.segment.columnWidth
                         let columnSpan = max(0, endColumn - startColumn)
                         if columnSpan > 0 {
                             var rect = CGRect(
@@ -3587,7 +4182,6 @@ extension TerminalView {
 
             // Glyph drawing loop — reuses cached CTLines
             for prepared in preparedSegments {
-                var processedGlyphs = 0
                 for preparedRun in prepared.runs {
                     let run = preparedRun.run
                     let runGlyphsCount = CTRunGetGlyphCount(run)
@@ -3604,61 +4198,65 @@ extension TerminalView {
                     var coreTextPositions = [CGPoint](repeating: .zero, count: runGlyphsCount)
                     CTRunGetPositions(run, CFRange(), &coreTextPositions)
 
-                    var positions = [CGPoint](repeating: .zero, count: runGlyphsCount)
-                    if prepared.segment.utf16IsCellIdentity {
-                        // One UTF-16 unit per cell: glyph index arithmetic
-                        // yields each glyph's column directly.
-                        let startColumn = prepared.segment.column + (processedGlyphs * prepared.segment.columnWidth)
-                        for i in 0..<runGlyphsCount {
-                            let glyphColumn = startColumn + (i * prepared.segment.columnWidth)
-                            positions[i] = CGPoint(
-                                x: lineOrigin.x + CGFloat(glyphColumn) * cellDimension.width,
-                                y: lineOrigin.y + yOffset + coreTextPositions[i].y)
-                        }
-                    } else {
-                        var runIndices = [CFIndex](repeating: 0, count: runGlyphsCount)
-                        CTRunGetStringIndices(run, CFRange(), &runIndices)
-
-                        // Position each glyph at its source cell's column; glyphs
-                        // sharing a cell (base + combining marks) keep their
-                        // CoreText offsets relative to the cluster's first glyph,
-                        // so marks overlay the base instead of shifting columns.
-                        // Same-cell glyphs are adjacent in glyph order, so a pair
-                        // of locals replaces a per-run anchor dictionary.
-                        var anchorOrdinal = -1
-                        var anchorX: CGFloat = 0
-                        for i in 0..<runGlyphsCount {
-                            let ctPosition = coreTextPositions[i]
-                            let ordinal = prepared.segment.cellOrdinal(forUTF16: runIndices[i])
-                            let intraCluster: CGFloat
-                            if ordinal == anchorOrdinal {
-                                intraCluster = ctPosition.x - anchorX
-                            } else {
-                                anchorOrdinal = ordinal
-                                anchorX = ctPosition.x
-                                intraCluster = 0
-                            }
-                            let glyphColumn = prepared.segment.column + (ordinal * prepared.segment.columnWidth)
-                            positions[i] = CGPoint(
-                                x: lineOrigin.x + CGFloat(glyphColumn) * cellDimension.width + intraCluster,
-                                y: lineOrigin.y + yOffset + ctPosition.y)
-                        }
+                    // Glyphs are mapped to cells through their source UTF-16
+                    // index, not their glyph index: a ligature covers several
+                    // cells with one glyph, and combining marks put several
+                    // glyphs in one cell. CoreText exposes the indices without
+                    // a copy for plain runs; shaped runs need the copy.
+                    let indicesPtr = CTRunGetStringIndicesPtr(run)
+                    var copiedIndices: [CFIndex] = []
+                    if indicesPtr == nil {
+                        copiedIndices = [CFIndex](repeating: 0, count: runGlyphsCount)
+                        CTRunGetStringIndices(run, CFRange(), &copiedIndices)
                     }
-                    processedGlyphs += runGlyphsCount
+                    func cellOrdinal(ofGlyph i: Int) -> Int {
+                        prepared.segment.cellOrdinal(forUTF16: indicesPtr?[i] ?? copiedIndices[i])
+                    }
 
+                    var positions = [CGPoint](repeating: .zero, count: runGlyphsCount)
+                    // Position each glyph at its source cell's column; glyphs
+                    // sharing a cell (base + combining marks) keep their
+                    // CoreText offsets relative to the cluster's first glyph,
+                    // so marks overlay the base instead of shifting columns.
+                    // Same-cell glyphs are adjacent in glyph order, so a pair
+                    // of locals replaces a per-run anchor dictionary.
+                    var anchorOrdinal = -1
+                    var anchorX: CGFloat = 0
+                    for i in 0..<runGlyphsCount {
+                        let ctPosition = coreTextPositions[i]
+                        let ordinal = cellOrdinal(ofGlyph: i)
+                        let intraCluster: CGFloat
+                        if ordinal == anchorOrdinal {
+                            intraCluster = ctPosition.x - anchorX
+                        } else {
+                            anchorOrdinal = ordinal
+                            anchorX = ctPosition.x
+                            intraCluster = 0
+                        }
+                        let glyphColumn = prepared.segment.column + (ordinal * prepared.segment.columnWidth)
+                        positions[i] = CGPoint(
+                            x: lineOrigin.x + CGFloat(glyphColumn) * cellDimension.width + intraCluster,
+                            y: lineOrigin.y + yOffset + ctPosition.y)
+                    }
                     context.setFillColor(
                         coreGraphicsRenderCache.cgColor(
                             for: preparedRun.foregroundColor ?? renderContext.effectiveForegroundColor))
 
                     // Center full-width (CJK) and substituted glyphs within their
                     // multi-cell slot instead of pinning them to the cell's left
-                    // edge. `positions` stays grid-aligned for the decorations
-                    // below; only `glyphPositions` is shifted/scaled.
+                    // edge. `positions` stays grid-aligned; only
+                    // `glyphPositions` is shifted/scaled.
                     let ctRunFont = runFont as CTFont
                     var glyphPositions = positions
                     var scaledFits: [GlyphSlotFit]? = nil
                     let glyphPolicy = preparedRun.glyphPolicy
-                    if glyphPolicy != nil || prepared.segment.columnWidth >= 2 {
+                    // Single-cell glyphs are only fitted when CoreText took
+                    // them from a fallback font, so primary-font text keeps
+                    // the fast path.
+                    let fitsFallbackGlyphs = glyphPolicy == nil
+                        && prepared.segment.columnWidth == 1
+                        && !isPrimaryFont(ctRunFont)
+                    if glyphPolicy != nil || prepared.segment.columnWidth >= 2 || fitsFallbackGlyphs {
                         var computed = [GlyphSlotFit](repeating: .identity, count: runGlyphsCount)
                         var anyScaled = false
                         for i in 0..<runGlyphsCount {
@@ -3667,6 +4265,15 @@ extension TerminalView {
                                 fit = glyphSlotFit(font: ctRunFont, glyph: runGlyphs[i],
                                                    columnWidth: prepared.segment.columnWidth,
                                                    policy: glyphPolicy)
+                            } else if fitsFallbackGlyphs {
+                                // Only a glyph that is alone in exactly one
+                                // cell: combining marks stay on their base,
+                                // and a conjunct keeps its multi-cell span.
+                                let ordinal = cellOrdinal(ofGlyph: i)
+                                let isAlone = (i == 0 || cellOrdinal(ofGlyph: i - 1) != ordinal)
+                                    && (i + 1 < runGlyphsCount ? cellOrdinal(ofGlyph: i + 1)
+                                                               : preparedRun.sourceCells.upperBound) == ordinal + 1
+                                fit = isAlone ? fallbackGlyphFit(font: ctRunFont, glyph: runGlyphs[i]) : .identity
                             } else {
                                 fit = glyphSlotFit(font: ctRunFont, glyph: runGlyphs[i], columnWidth: prepared.segment.columnWidth)
                             }
@@ -3676,6 +4283,13 @@ extension TerminalView {
                             if fit.scaleX != 1 || fit.scaleY != 1 { anyScaled = true }
                         }
                         if anyScaled { scaledFits = computed }
+                    }
+
+                    // Slot fitting and fractional view heights can place an
+                    // otherwise cell-aligned glyph between device pixels.
+                    // Rasterize at an integral origin, matching the Metal atlas.
+                    for i in glyphPositions.indices {
+                        glyphPositions[i] = CellGeometry.pixelAlignedGlyphOrigin(glyphPositions[i], in: context)
                     }
 
                     if let scaledFits {
@@ -3705,12 +4319,21 @@ extension TerminalView {
                         CTFontDrawGlyphs(runFont, runGlyphs, &glyphPositions, glyphPositions.count, context)
                     }
 
-                    // Draw other attributes (decorations stay grid-aligned).
+                    // Draw other attributes, once per source cell (a ligature
+                    // covers several cells, a wide cell several columns).
                     // The dictionary is only bridged for the rare decorated
                     // runs; undecorated runs skip the call entirely.
                     if preparedRun.hasDecorations {
                         let runAttributes = preparedRun.attributes as? [NSAttributedString.Key: Any] ?? [:]
-                        drawRunAttributes(runAttributes, glyphPositions: positions, in: context)
+                        let baselineY = lineOrigin.y + yOffset + coreTextPositions[0].y
+                        let decorationPositions = preparedRun.sourceCells.map { ordinal in
+                            CGPoint(x: lineOrigin.x + CGFloat(prepared.segment.column + ordinal * prepared.segment.columnWidth) * cellDimension.width,
+                                    y: baselineY)
+                        }
+                        drawRunAttributes(runAttributes,
+                                          glyphPositions: decorationPositions,
+                                          cellWidth: ceil(CGFloat(prepared.segment.columnWidth) * cellDimension.width),
+                                          in: context)
                     }
                 }
             }
@@ -3789,9 +4412,12 @@ extension TerminalView {
         }
         
 #if os(macOS)
-        // Fills gaps at the end with the default terminal background
+        // Fills gaps at the end with the default terminal background. A
+        // translucent background is already there: the layer paints it (or,
+        // with translucent cell backgrounds, the fill at the top of this
+        // draw), and filling it again would composite it twice.
         let box = CGRect (x: 0, y: 0, width: bounds.width, height: bounds.height.truncatingRemainder(dividingBy: cellHeight))
-        if dirtyRect.intersects(box) {
+        if dirtyRect.intersects(box) && renderContext.effectiveBackgroundColor.cgColor.alpha >= 1 {
             renderContext.effectiveBackgroundColor.setFill()
             context.fill ([box])
         }
@@ -3860,6 +4486,9 @@ extension TerminalView {
         }
     }
     
+}
+
+extension TerminalView {
     /// What one prepared frame implies for the main thread.
     ///
     /// `PreparedFrame` stays in the render owner. Only its checked-Sendable
@@ -3990,6 +4619,11 @@ extension TerminalView {
     func captureFrameViewState () -> FrameViewState?
     {
         guard terminal != nil else { return nil }
+#if os(macOS)
+        if urlPreview != nil && !enableOsc8Hyperlinks {
+            removePreviewUrl()
+        }
+#endif
         return FrameViewState(view: self)
     }
 
@@ -4034,6 +4668,12 @@ extension TerminalView {
 #endif
         updateTextBlinkLifecycle(blinkRows: effects.blinkRows)
 
+        if let delay = effects.searchRetryDelay {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.frameDriver?.markDirty()
+            }
+        }
+
         if let changed = effects.rangeChanged {
             terminalDelegate?.rangeChanged(source: self, startY: changed.start,
                                            endY: changed.end)
@@ -4046,9 +4686,16 @@ extension TerminalView {
 #endif
 #if os(macOS)
             NSAccessibility.post(element: self, notification: .valueChanged)
-            NSAccessibility.post(element: self, notification: .selectedTextChanged)
 #endif
         }
+#if os(macOS)
+        // On a change to the selection, not on each frame of output:
+        // VoiceOver reads the whole selection each time it hears this.
+        if effects.selection != accessibilitySelection {
+            accessibilitySelection = effects.selection
+            NSAccessibility.post(element: self, notification: .selectedTextChanged)
+        }
+#endif
 
         if consumeScrolledDirty() {
             updateScroller()
@@ -4138,22 +4785,84 @@ extension TerminalView {
         } else if cursor.hidden && caretView.superview == self {
             caretView.removeFromSuperview()
         }
-        let doublePosition = cursor.renderMode == .single ? 1.0 : 2.0
-        #if os(iOS) || os(visionOS)
-        let offset = cellDimension.height * CGFloat(cursor.absoluteRow)
-        let lineOrigin = CGPoint(x: 0, y: offset)
-        #else
-        let offset = cellDimension.height * CGFloat(cursor.screenRow + 1)
-        let lineOrigin = CGPoint(x: 0, y: frame.height - offset)
-        #endif
-        caretView.frame.origin = CGPoint(
-            x: lineOrigin.x + cellDimension.width * doublePosition * CGFloat(cursor.visualCol),
-            y: lineOrigin.y)
-        caretView.frame.size.width = cellDimension.width * doublePosition *
-            CGFloat(cursor.columnWidth)
+        let rect = caretRect(screenRow: cursor.screenRow, absoluteRow: cursor.absoluteRow,
+                             visualCol: cursor.visualCol, columnWidth: cursor.columnWidth,
+                             renderMode: cursor.renderMode)
+        caretView.frame.origin = rect.origin
+        caretView.frame.size.width = rect.width
+        caretView.powerlineRenderMode = cursor.renderMode
         caretView.setText(cursor.renderData)
     }
     
+    /// The caret rectangle, in view coordinates, for a cursor at these cells.
+    /// The height is one cell; `caretView` gets its height from `updateCaretView`.
+    func caretRect (screenRow: Int, absoluteRow: Int, visualCol: Int, columnWidth: Int,
+                    renderMode: BufferLine.RenderLineMode) -> CGRect
+    {
+        let doublePosition = renderMode == .single ? 1.0 : 2.0
+        #if os(iOS) || os(visionOS)
+        let y = cellDimension.height * CGFloat(absoluteRow)
+        #else
+        let y = frame.height - cellDimension.height * CGFloat(screenRow + 1)
+        #endif
+        return CGRect(x: cellDimension.width * doublePosition * CGFloat(visualCol),
+                      y: y,
+                      width: cellDimension.width * doublePosition * CGFloat(columnWidth),
+                      height: cellDimension.height)
+    }
+
+#if canImport(MetalKit)
+    /// Calculates the caret rectangle, in view coordinates, from the terminal's
+    /// live cursor. Use it only when Metal draws the cursor: Metal does not
+    /// move `caretView`.
+    ///
+    /// On macOS, when the cursor is not on a visible row (the user scrolled
+    /// back), the rectangle goes on the nearest visible row, at the cursor
+    /// column. On iOS and visionOS, the view is a scroll view and `caretRect`
+    /// calculates y from the absolute row. Thus the rectangle stays at the
+    /// cursor row in the content.
+    ///
+    /// The terminal lock is not reentrant. When the calling thread holds the
+    /// lock (for example in a delegate callback), this function reads the
+    /// terminal directly. It cannot then enter the render owner, so it uses
+    /// the logical column also on a BiDi row.
+    ///
+    /// This function does not do a BiDi layout under the terminal lock. It
+    /// gets the visual column from the BiDi layout of the last render
+    /// snapshot, after it releases the lock.
+    func liveCaretRect () -> CGRect?
+    {
+        let lockHeld = terminal.terminalLock.isLockedByCurrentThread
+        let read = { (terminal: Terminal) -> (screenRow: Int, absoluteRow: Int, logicalCol: Int,
+                                               columnWidth: Int, renderMode: BufferLine.RenderLineMode,
+                                               onScreen: Bool)? in
+            let buffer = terminal.displayBuffer
+            let absoluteRow = buffer.yBase + buffer.y
+            guard terminal.rows > 0, absoluteRow >= 0, absoluteRow < buffer.lines.count else {
+                return nil
+            }
+            let screenRow = absoluteRow - buffer.yDisp
+            let onScreen = screenRow >= 0 && screenRow < terminal.rows
+            let line = buffer.lines[absoluteRow]
+            // The same cell that the render snapshot uses for its cursor.
+            let logicalCol = line.count > 0 ? max(0, min(buffer.x, line.count - 1)) : buffer.x
+            let width = line.count > 0 ? max(1, Int(line.packedView(at: logicalCol).width)) : 1
+            return (min(max(screenRow, 0), terminal.rows - 1), absoluteRow, logicalCol,
+                    width, line.renderMode, onScreen)
+        }
+        guard let cursor = lockHeld ? read(terminal) : withTerminal(read) else { return nil }
+        var visualCol = cursor.logicalCol
+        if !lockHeld, cursor.onScreen,
+           let column = renderOwner.snapshotVisualColumn(absoluteRow: cursor.absoluteRow,
+                                                         logicalColumn: cursor.logicalCol) {
+            visualCol = column
+        }
+        return caretRect(screenRow: cursor.screenRow, absoluteRow: cursor.absoluteRow,
+                         visualCol: visualCol, columnWidth: cursor.columnWidth,
+                         renderMode: cursor.renderMode)
+    }
+#endif
+
     /// Queues a frame without waiting for the next display-link callback.
     func updateDisplay ()
     {
@@ -4381,12 +5090,16 @@ extension TerminalView {
             diagnostics.bytesFed += count
             diagnostics.batches += 1
         }
+        outputGeneration.withLock { $0 &+= 1 }
     }
 
     func setupFrameDriver () {
         let driver = FrameDriver(signal: frameSignal)
         driver.onTick = { [weak self] in
             self?.frameTick()
+        }
+        driver.onViewUpdate = { [weak self] in
+            self?.applyPendingViewUpdates()
         }
         driver.onVisibilityChanged = { [weak self] visible in
             self?.renderOwner.setTerminalVisibility(
@@ -4397,9 +5110,19 @@ extension TerminalView {
     
     ///
     /// This takes a string returned by events (NSEvent or UIKey) as the 'charactersIngoringModifiers'
-    /// and returns the control-version of that, and only applies to a handful of characters
+    /// and returns the control-version of that, and only applies to a handful of characters.
+    ///
+    /// As in kitty and Ghostty, Control-/ also sends Control-_, the digits 2 to 8 send NUL, ESC,
+    /// FS, GS, RS, US and DEL, and Control-? sends DEL.
     ///
     func applyControlToEventCharacters (_ ch: String) -> [UInt8]
+    {
+        Self.controlBytes(forEventCharacters: ch)
+    }
+
+    /// The Control version of a key's characters, for the characters that
+    /// have one (see ``applyControlToEventCharacters(_:)``).
+    nonisolated static func controlBytes (forEventCharacters ch: String) -> [UInt8]
     {
         let arr = [UInt8](ch.utf8)
         if arr.count == 1 {
@@ -4410,18 +5133,20 @@ extension TerminalView {
                 value = (ch.asciiValue! - 0x40 /* - 'A' + 1 */)
             case "a"..."z":
                 value = (ch.asciiValue! - 0x60 /* - 'a' + 1 */)
-            case "\\":
+            case "\\", "4":
                 value = 0x1c
-            case "_":
+            case "_", "/", "7":
                 value = 0x1f
-            case "]":
+            case "]", "5":
                 value = 0x1d
-            case "[":
+            case "[", "3":
                 value = 0x1b
             case "^", "6":
                 value = 0x1e
-            case " ":
+            case " ", "@", "2":
                 value = 0
+            case "?", "8":
+                value = 0x7f
             default:
                 return []
             }
@@ -4666,6 +5391,11 @@ extension TerminalView {
     public func programStatusProcessExited() {
         withTerminal { $0.programStatusProcessExited() }
     }
+
+    /// Empties both pointer-shape stacks after a remote or child process exits.
+    public func resetMousePointerShapes() {
+        withTerminal { $0.resetMousePointerShapes() }
+    }
          
     /**
      * Triggers a resize of the underlying terminal to the desired columsn and rows
@@ -4680,6 +5410,8 @@ extension TerminalView {
                 cellWidth: cellPixels.width,
                 cellHeight: cellPixels.height)
             terminal.softReset()
+            // Search positions and highlight ranges are for the old layout.
+            search?.invalidate()
         }
         terminalDelegate?.sizeChanged(source: self, newCols: cols, newRows: rows)
         updateScroller()
@@ -4763,18 +5495,29 @@ extension TerminalView {
     /// Cell coordinates are zero-based. Pixel coordinates default to the cell
     /// coordinates, matching Terminal.sendEvent. Buttons 0, 1, 2 and 4...7
     /// are supported; other buttons and negative or overflowing cell coordinates
-    /// are ignored. The host decides when to report an event;
+    /// are ignored. `motion` reports the pointer moving with `button` held, as
+    /// Terminal.sendMotion does (a drag); it is ignored on a release. The host
+    /// decides when to report an event;
     /// this method does not consult allowMouseReporting or suppress off-mode
     /// reports. Unlike keyboard input, mouse responses do not register an
     /// OSC 133 semantic submission. Delivery is synchronous on the main actor,
     /// after releasing the terminal lock.
+    ///
+    /// Use one handler to report each gesture. If both the host and the view
+    /// report the same gesture, the program receives duplicate mouse events.
+    /// Disable the view's matching gesture handler when the host reports it.
+    ///
+    /// For a drag, send a press before motion. If the mouse mode requires a
+    /// release, send it when the gesture ends or is cancelled. A host that
+    /// stops a reported drag must still send that release. Without it, the
+    /// program can keep the button in the pressed state.
     @MainActor
-    public func sendMouseEvent(button: Int, release: Bool,
+    public func sendMouseEvent(button: Int, release: Bool, motion: Bool = false,
                                shift: Bool = false, meta: Bool = false,
                                control: Bool = false, col: Int, row: Int,
                                pixelX: Int? = nil, pixelY: Int? = nil) {
         guard let bytes = renderOwner.mouseEventBytes(
-            button: button, release: release, shift: shift, meta: meta,
+            button: button, release: release, motion: motion, shift: shift, meta: meta,
             control: control, col: col, row: row, pixelX: pixelX, pixelY: pixelY)
         else { return }
         terminalDelegate?.send(source: self, data: bytes[...])
@@ -4856,6 +5599,14 @@ extension TerminalView {
     }
     
     public nonisolated func createImageFromBitmap(source: Terminal, bytes: inout [UInt8], width: Int, height: Int) {
+        guard width > 0, height > 0 else {
+            return
+        }
+        let (bytesPerRow, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !rowOverflow, !totalOverflow, bytes.count >= totalBytes else {
+            return
+        }
         let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo: CGBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         let pixelData = NSData(bytes: bytes, length: bytes.count)
@@ -4864,7 +5615,7 @@ extension TerminalView {
         }
         guard let cgimage: CGImage = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: width * 4, space: rgbColorSpace, bitmapInfo: bitmapInfo,
+                bytesPerRow: bytesPerRow, space: rgbColorSpace, bitmapInfo: bitmapInfo,
                 provider: providerRef, decode: nil, shouldInterpolate: true,
                 intent: .defaultIntent) else {
             return
@@ -4874,21 +5625,312 @@ extension TerminalView {
         guard let metrics = cachedImageMetricsValue() else {
             return
         }
-        let terminalWidth = CGFloat(source.cols) * metrics.cellSize.width
         insertImage(image, terminal: source,
-                    width: CGFloat(width) > terminalWidth ? .percent(100) : .auto,
+                    width: Self.sixelWidthRequest(imageWidth: width, columns: source.cols,
+                                                  cellWidth: metrics.cellSize.width,
+                                                  imageScale: metrics.imageScale),
                     height: .auto,
                     preserveAspectRatio: true)
     }
-   
+
+    /// The width of a Sixel image of `imageWidth` pixels. Programs size Sixel
+    /// images with the cell size that the terminal reports, in device pixels,
+    /// and `.auto` shows one image pixel on one device pixel. Only an image
+    /// wider than the terminal in device pixels takes the terminal's width.
+    nonisolated static func sixelWidthRequest (imageWidth: Int, columns: Int, cellWidth: CGFloat,
+                                               imageScale: CGFloat) -> ImageSizeRequest {
+        let terminalPixels = CGFloat(columns) * cellWidth * imageScale
+        return CGFloat(imageWidth) > terminalPixels ? .percent(100) : .auto
+    }
+
+    /// ImageIO formats that support subsampled decoding without allocating the
+    /// full uncompressed pixel buffer first.
+    private nonisolated static let subsampledRasterImageTypes: Set<String> = [
+        "public.jpeg",
+        "public.heic",
+        "public.heif",
+    ]
+
+    /// Draws a lazy ImageIO `CGImage` once into an RGBA bitmap so `insertImage`
+    /// does not re-decode the source container on every stripe.
+    private nonisolated static func rasterizeInlineCGImage(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let (bytesPerRow, overflow) = width.multipliedReportingOverflow(by: 4)
+        guard width > 0, height > 0, !overflow,
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    /// Scans JPEG markers up to the first start-of-frame or scan header and
+    /// returns `true` when the bitstream uses progressive encoding (SOF2/6/10/14).
+    nonisolated static func isProgressiveJpegData(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            let count = raw.count
+            guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            var i = 2
+            while i + 1 < count {
+                if bytes[i] != 0xFF {
+                    return false
+                }
+                while i < count && bytes[i] == 0xFF {
+                    i += 1
+                }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                switch marker {
+                case 0xC2, 0xC6, 0xCA, 0xCE:
+                    return true
+                case 0xC0, 0xC1, 0xC3, 0xC5, 0xC7, 0xC9, 0xCB, 0xCD, 0xCF, 0xDA, 0xD9:
+                    return false
+                case 0x01, 0xD0...0xD8:
+                    continue
+                default:
+                    guard i + 1 < count else { return false }
+                    let segmentLength = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                    guard segmentLength >= 2, i + segmentLength <= count else { return false }
+                    i += segmentLength
+                }
+            }
+            return false
+        }
+    }
+
+    #if canImport(ImageIO)
+    /// Returns `true` when JFIF metadata or JPEG SOF markers indicate
+    /// progressive encoding, which causes ImageIO to decode the full image on
+    /// each crop.
+    private nonisolated static func isProgressiveJpeg(data: Data, props: [CFString: Any]) -> Bool {
+        if let jfif = props[kCGImagePropertyJFIFDictionary] as? [CFString: Any],
+           (jfif[kCGImagePropertyJFIFIsProgressive] as? NSNumber)?.boolValue == true {
+            return true
+        }
+        return Self.isProgressiveJpegData(data)
+    }
+    #endif
+
+    /// Selects the smallest power-of-two divisor (2, 4, or 8) whose reduced
+    /// dimensions fit within `maximumDecodedBytes`, and returns
+    /// `max(1, max(width, height) / divisor)` as the thumbnail pixel cap.
+    /// Setting `kCGImageSourceThumbnailMaxPixelSize` at or below `longSide / 2`
+    /// lets ImageIO decode at a reduced resolution instead of decoding the full
+    /// source image first. Divisor 2 handles almost all inputs within the 4x
+    /// source ceiling; 4 and 8 cover odd-dimension rounding and narrow strips.
+    nonisolated static func subsampledInlineDecodePlan(
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int,
+        maximumDecodedBytes: Int
+    ) -> (divisor: Int, maxPixelSize: Int)? {
+        guard width > 0, height > 0, bytesPerPixel > 0, maximumDecodedBytes > 0 else {
+            return nil
+        }
+        let longSide = max(width, height)
+        for divisor in [2, 4, 8] {
+            let subWidth = (width + divisor - 1) / divisor
+            let subHeight = (height + divisor - 1) / divisor
+            let (pixels, pOverflow) = Int64(subWidth).multipliedReportingOverflow(by: Int64(subHeight))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+            if !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(maximumDecodedBytes) {
+                return (divisor, max(1, longSide / divisor))
+            }
+        }
+        return nil
+    }
+
+    /// Computes the maximum estimated source decoded byte size before ImageIO
+    /// decoding or subsampled downsampling.
+    nonisolated static func inlineImageSourceByteCeiling(
+        forType type: String,
+        limits: InlineImageConfiguration
+    ) -> Int64 {
+        let canDownsample = limits.downsampleOversizedImages && Self.subsampledRasterImageTypes.contains(type)
+        if canDownsample {
+            let (quadBytes, quadOverflow) = Int64(limits.maximumDecodedBytes).multipliedReportingOverflow(by: 4)
+            let cappedQuad = min(Int64(400 * 1024 * 1024), quadOverflow ? Int64.max : quadBytes)
+            return max(Int64(limits.maximumDecodedBytes), cappedQuad)
+        } else {
+            return Int64(limits.maximumDecodedBytes)
+        }
+    }
+
+    /// Decodes an untrusted inline image payload through ImageIO using
+    /// `Terminal.allowedRasterImageTypes` and the pixel and byte limits in
+    /// `terminal.options.inlineImages`. This method rejects vector formats,
+    /// document formats, and oversized images before it allocates a bitmap.
+    /// When `downsampleOversizedImages` is `true`, it downsamples JPEG and
+    /// HEIC/HEIF images whose full decoded size exceeds `maximumDecodedBytes`
+    /// while their dimensions stay within `maximumPixelDimension`. It honors
+    /// embedded EXIF orientation and DPI metadata on both macOS and iOS.
+    nonisolated static func decodeInlineImage(data: Data, terminal: Terminal) -> TTImage? {
+        let limits = terminal.options.inlineImages
+        guard !data.isEmpty,
+              limits.maximumPixelDimension > 0,
+              limits.maximumDecodedBytes > 0 else {
+            return nil
+        }
+        #if canImport(ImageIO)
+        let pngSignature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        if data.starts(with: pngSignature),
+           !terminal.validateKittyPNGHeader(
+                data,
+                maxDimension: limits.maximumPixelDimension,
+                maxPixelBytes: limits.maximumDecodedBytes) {
+            return nil
+        }
+        let imageOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, imageOptions),
+              let type = CGImageSourceGetType(source) as String?,
+              Terminal.allowedRasterImageTypes.contains(type),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, imageOptions) as? [CFString: Any],
+              let pixelWidth = props[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = props[kCGImagePropertyPixelHeight] as? Int,
+              pixelWidth > 0,
+              pixelHeight > 0,
+              pixelWidth <= limits.maximumPixelDimension,
+              pixelHeight <= limits.maximumPixelDimension,
+              let bytesPerPixel = Terminal.estimatedDecodedBytesPerPixel(from: props) else {
+            return nil
+        }
+        let (pixelCount, pixelOverflow) = Int64(pixelWidth).multipliedReportingOverflow(by: Int64(pixelHeight))
+        let (fullDecodedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: Int64(bytesPerPixel))
+        guard !pixelOverflow, !byteOverflow, fullDecodedBytes > 0 else {
+            return nil
+        }
+
+        let sourceByteCeiling = Self.inlineImageSourceByteCeiling(forType: type, limits: limits)
+        guard fullDecodedBytes <= sourceByteCeiling else {
+            return nil
+        }
+
+        func decodedImageFitsBudget(_ image: CGImage) -> Bool {
+            let decodedBpp = max(4, (image.bitsPerPixel + 7) / 8)
+            let (pixels, pOverflow) = Int64(image.width).multipliedReportingOverflow(by: Int64(image.height))
+            let (bytes, bOverflow) = pixels.multipliedReportingOverflow(by: Int64(decodedBpp))
+            return !pOverflow && !bOverflow && bytes > 0 && bytes <= Int64(limits.maximumDecodedBytes)
+        }
+
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        let swapsAxes = orientation >= 5 && orientation <= 8
+        let needsDownsample = fullDecodedBytes > Int64(limits.maximumDecodedBytes)
+        let needsTransform = orientation != 1
+
+        let cgImage: CGImage
+        if !needsDownsample && !needsTransform {
+            guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, imageOptions),
+                  decoded.width == pixelWidth,
+                  decoded.height == pixelHeight,
+                  decodedImageFitsBudget(decoded) else {
+                return nil
+            }
+            let isProgressiveJpeg = type == "public.jpeg" && Self.isProgressiveJpeg(data: data, props: props)
+            if type == "public.jpeg" && !isProgressiveJpeg {
+                cgImage = decoded
+            } else {
+                cgImage = Self.rasterizeInlineCGImage(decoded) ?? decoded
+            }
+        } else {
+            let maxPixelSize: Int
+            if needsDownsample {
+                guard let plan = Self.subsampledInlineDecodePlan(
+                    width: pixelWidth,
+                    height: pixelHeight,
+                    bytesPerPixel: bytesPerPixel,
+                    maximumDecodedBytes: limits.maximumDecodedBytes) else {
+                    return nil
+                }
+                maxPixelSize = plan.maxPixelSize
+            } else {
+                maxPixelSize = max(pixelWidth, pixelHeight)
+            }
+
+            func makeThumbnail(maxPixels: Int) -> CGImage? {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: false,
+                    kCGImageSourceShouldCache: false,
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }
+
+            guard let firstThumb = makeThumbnail(maxPixels: maxPixelSize),
+                  firstThumb.width > 0,
+                  firstThumb.height > 0 else {
+                return nil
+            }
+            let selectedThumb: CGImage
+            if decodedImageFitsBudget(firstThumb) {
+                selectedThumb = firstThumb
+            } else if needsDownsample {
+                let actualBpp = max(4, (firstThumb.bitsPerPixel + 7) / 8)
+                let actualBytes = Double(firstThumb.width) * Double(firstThumb.height) * Double(actualBpp)
+                let shrink = sqrt(Double(limits.maximumDecodedBytes) / actualBytes)
+                let longSide = max(firstThumb.width, firstThumb.height)
+                let retryMaxPixels = max(1, min(maxPixelSize - 1, Int(floor(Double(longSide) * shrink)) - 1))
+                guard retryMaxPixels < maxPixelSize,
+                      let retryThumb = makeThumbnail(maxPixels: retryMaxPixels),
+                      retryThumb.width > 0,
+                      retryThumb.height > 0,
+                      decodedImageFitsBudget(retryThumb) else {
+                    return nil
+                }
+                selectedThumb = retryThumb
+            } else {
+                return nil
+            }
+            cgImage = selectedThumb
+        }
+
+        func validDpi(_ key: CFString) -> CGFloat {
+            guard let raw = (props[key] as? NSNumber)?.doubleValue,
+                  raw.isFinite, raw >= 1.0, raw <= 72_000.0 else {
+                return 72.0
+            }
+            return CGFloat(raw)
+        }
+        let rawDpiWidth = validDpi(kCGImagePropertyDPIWidth)
+        let rawDpiHeight = validDpi(kCGImagePropertyDPIHeight)
+        let orientedPixelWidth = swapsAxes ? pixelHeight : pixelWidth
+        let orientedPixelHeight = swapsAxes ? pixelWidth : pixelHeight
+        let orientedDpiWidth = swapsAxes ? rawDpiHeight : rawDpiWidth
+        let orientedDpiHeight = swapsAxes ? rawDpiWidth : rawDpiHeight
+        let pointWidth = CGFloat(orientedPixelWidth) * 72.0 / orientedDpiWidth
+        let pointHeight = CGFloat(orientedPixelHeight) * 72.0 / orientedDpiHeight
+        guard pointWidth.isFinite, pointHeight.isFinite, pointWidth > 0, pointHeight > 0 else {
+            return nil
+        }
+        #if os(iOS) || os(visionOS)
+        let imageScale = CGFloat(cgImage.width) / pointWidth
+        let validScale = (imageScale.isFinite && imageScale > 0) ? imageScale : 1.0
+        return UIImage(cgImage: cgImage, scale: validScale, orientation: .up)
+        #else
+        return NSImage(cgImage: cgImage, size: CGSize(width: pointWidth, height: pointHeight))
+        #endif
+        #else
+        return nil
+        #endif
+    }
+
     public nonisolated func createImage (source: Terminal, data: Data, width widthRequest: ImageSizeRequest, height heightRequest: ImageSizeRequest, preserveAspectRatio: Bool)
     {
-        // Multiplex patch: these bytes are remote terminal output (OSC 1337
-        // `File=`), and encoded size says nothing about decoded size — a few
-        // hundred kilobytes of valid PNG can decode to gigabytes of bitmap.
-        // Decode through a bounded downsample; the image is drawn into text
-        // cells either way.
-        guard let img = TerminalView.boundedImage (from: data) else {
+        guard let img = Self.decodeInlineImage(data: data, terminal: source) else {
             return
         }
         insertImage(img, terminal: source,
@@ -4897,30 +5939,6 @@ extension TerminalView {
                     preserveAspectRatio: preserveAspectRatio)
     }
     
-    /// Multiplex patch: the longest edge an inline image decodes to.
-    nonisolated static let maxInlineImagePixelEdge = 4096
-
-    /// Multiplex patch: ImageIO decode with a pixel ceiling — see
-    /// `createImage(source:data:...)`.
-    nonisolated static func boundedImage (from data: Data) -> TTImage? {
-        guard let source = CGImageSourceCreateWithData (data as CFData, nil),
-              CGImageSourceGetCount (source) > 0 else {
-            return nil
-        }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxInlineImagePixelEdge,
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex (
-            source, 0, options as CFDictionary) else {
-            return nil
-        }
-        return TTImage (
-            cgImage: cgImage,
-            size: CGSize (width: cgImage.width, height: cgImage.height))
-    }
-
     // Inserts the specified image at the current buffer position (x, y) using the specified size requests
     // and aspect ratio request.   The insertion is done by adding slices of the image, one per line
     // to the buffer.
@@ -4930,13 +5948,23 @@ extension TerminalView {
                                   height heightRequest: ImageSizeRequest,
                                   preserveAspectRatio: Bool)
     {
-        guard let metrics = cachedImageMetricsValue() else {
+        let limits = terminal.options.inlineImages
+        guard limits.maximumDisplayDimension > 0,
+              limits.maximumDisplayRows > 0,
+              let metrics = cachedImageMetricsValue() else {
             return
         }
         let cellSize = metrics.cellSize
+        let displayScale = metrics.imageScale
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              cellSize.width.isFinite, cellSize.height.isFinite,
+              cellSize.width > 0, cellSize.height > 0,
+              displayScale.isFinite, displayScale > 0 else {
+            return
+        }
         let buffer = terminal.buffer
         var img = image
-        let displayScale = metrics.imageScale
         
         // Converts a size request in a single dimension into an absolute pixel value, where
         // the `dim` is the request, `regionSize` is the available view space, and `imageSize` is
@@ -4954,26 +5982,15 @@ extension TerminalView {
             }
         }
 
-        let widthImageSize: CGFloat
-        let heightImageSize: CGFloat
-        switch widthRequest {
-        case .auto:
-            widthImageSize = img.size.width
-        default:
-            widthImageSize = img.size.width
-        }
-        switch heightRequest {
-        case .auto:
-            heightImageSize = img.size.height
-        default:
-            heightImageSize = img.size.height
-        }
+        let widthImageSize = img.size.width
+        let heightImageSize = img.size.height
 
         let terminalRegion = CGSize(width: CGFloat(terminal.cols) * cellSize.width,
                                     height: CGFloat(terminal.rows) * cellSize.height)
         var width = getPixels (fromDim: widthRequest, regionSize: terminalRegion.width, imageSize: widthImageSize, cellSize: cellSize.width)
         var height = getPixels (fromDim: heightRequest, regionSize: terminalRegion.height, imageSize: heightImageSize, cellSize: cellSize.height)
         
+        var needsScale = false
         if preserveAspectRatio {
             switch (widthRequest, heightRequest) {
             case (.auto, .auto):
@@ -4983,13 +6000,62 @@ extension TerminalView {
             case (.auto, _):
                 width = (height * img.size.width) / img.size.height
             case (_, _):
-                img = scale (image: img, size: CGSize (width: width, height: height))
+                needsScale = true
             }
         }
-        
-        let rows = Int (ceil (height/cellSize.height))
+
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return
+        }
+
+        let maxDisplay = CGFloat(limits.maximumDisplayDimension)
+        if width > maxDisplay || height > maxDisplay {
+            if preserveAspectRatio {
+                let factor = min(maxDisplay / width, maxDisplay / height)
+                width *= factor
+                height *= factor
+            } else {
+                width = min(width, maxDisplay)
+                height = min(height, maxDisplay)
+            }
+        }
+        let maxHeightForRows = CGFloat(limits.maximumDisplayRows) * cellSize.height
+        if height > maxHeightForRows {
+            if preserveAspectRatio {
+                let factor = maxHeightForRows / height
+                width *= factor
+                height = maxHeightForRows
+            } else {
+                height = maxHeightForRows
+            }
+        }
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return
+        }
+
+        let rowsDouble = ceil (height / cellSize.height)
+        guard rowsDouble.isFinite,
+              rowsDouble >= 1 else {
+            return
+        }
+        let rows = min(limits.maximumDisplayRows, Int(rowsDouble))
+
+        if needsScale {
+            img = scale (image: img, size: CGSize (width: width, height: height))
+            guard img.size.width.isFinite, img.size.height.isFinite,
+                  img.size.width > 0, img.size.height > 0 else {
+                return
+            }
+        }
+
+        let heightRatio = img.size.height / height
+        guard heightRatio.isFinite, heightRatio > 0 else {
+            return
+        }
         
         let stripeSize = CGSize (width: width, height: cellSize.height)
+        let stripePixelWidth = max(1, Int(stripeSize.width.rounded(.up)))
+        let stripePixelHeight = max(1, Int(cellSize.height.rounded(.up)))
         var didScroll = false
         #if os(iOS) || os(visionOS)
         var srcY: CGFloat = 0
@@ -4997,7 +6063,6 @@ extension TerminalView {
         var srcY: CGFloat = img.size.height
         #endif
         
-        let heightRatio = img.size.height/height
         for _ in 0..<rows {
             #if os(macOS)
             srcY -= cellSize.height * heightRatio
@@ -5009,7 +6074,7 @@ extension TerminalView {
             srcY += cellSize.height * heightRatio
             #endif
             
-            let attachedImage = AppleImage (image: stripe, width: Int (stripeSize.width), height: Int (cellSize.height), onCol: terminal.buffer.x)
+            let attachedImage = AppleImage (image: stripe, width: stripePixelWidth, height: stripePixelHeight, onCol: terminal.buffer.x)
             buffer.attachImage(attachedImage, toLineAt: buffer.y+buffer.yBase)
 
             terminal.updateRange (buffer.y)
@@ -5030,6 +6095,15 @@ extension TerminalView {
         }
     }
     
+    /// Which clicks at an OSC 133 shell prompt move the cursor to the click.
+    /// The default, `.enabled`, takes a click with no modifiers held.
+    /// `.requireModifier([.option])` takes only an Option-click, as
+    /// Terminal.app does, and leaves plain clicks to select and open links.
+    public var semanticPromptClickBehavior: SemanticPromptClickBehavior {
+        get { withTerminal { $0.semanticPromptClickBehavior } }
+        set { withTerminal { $0.semanticPromptClickBehavior = newValue } }
+    }
+
     /// Set to true if the selection is active, false otherwise
     public var selectionActive: Bool {
         get {
@@ -5051,6 +6125,43 @@ extension TerminalView {
         }
     }
     
+    /// Records the selection at the start of a user gesture.
+    func beginUserSelectionGesture () {
+        guard terminal != nil else { return }
+        selectionRevisionAtGestureStart = withTerminal { _ in selection.revision }
+    }
+
+    /// Reports the selection as finished if it changed after
+    /// ``beginUserSelectionGesture()``. A second call with no new gesture
+    /// does nothing.
+    func endUserSelectionGesture () {
+        guard terminal != nil else { return }
+        let revision = withTerminal { _ in selection.revision }
+        guard revision != selectionRevisionAtGestureStart else { return }
+        selectionRevisionAtGestureStart = revision
+        userSelectionFinished ()
+    }
+
+    /// Runs a user gesture that completes in one step, such as a tap or a
+    /// menu command, and reports the selection if the gesture changed it.
+    func userSelectionGesture (_ body: () -> Void) {
+        beginUserSelectionGesture ()
+        body ()
+        endUserSelectionGesture ()
+    }
+
+    /// Notifies the delegate, then copies the text as ``copyOnSelect`` specifies.
+    /// Does nothing when no range is selected.
+    private func userSelectionFinished () {
+        guard withTerminal({ _ in selection.active && selection.hasSelectionRange }) else { return }
+        terminalDelegate?.selectionFinished (source: self)
+        // Read the text after the delegate call, because the host can change
+        // or clear the selection there. Build it only when it is necessary.
+        guard copyOnSelect != .off, let text = getSelection (),
+              !text.allSatisfy(\.isWhitespace) else { return }
+        writeCopyOnSelectText (text)
+    }
+
     /// Selects the entire buffer
     public func selectAll () {
         withTerminal { _ in
@@ -5095,6 +6206,44 @@ extension TerminalView {
             return VisibleLinkRegion (target: match.text, rects: rects)
         }
     }
+    /// Sets the selection to the given buffer positions, scrollback included.
+    ///
+    /// A host can use this to highlight a region without a drag gesture, for
+    /// example the cells of a search match. The selection looks and copies
+    /// the same as one the user made. The end is exclusive, except that an
+    /// end in the last column includes that column. Positions outside the
+    /// buffer are clamped to it.
+    public func setSelectionRange(start: Position, end: Position) {
+        withTerminal { _ in
+            selection.setSelection(start: start, end: end)
+        }
+    }
+
+    /// Selects the output of one OSC 133 command, as whole rows.
+    ///
+    /// The selection is a row selection, as a triple-click makes: the copy
+    /// includes the last column, and Shift-click extends it by whole rows.
+    /// The search and the selection occur in one hold of the terminal lock,
+    /// so output that arrives during the call cannot move the rows. The rows
+    /// are the ones ``semanticCommandOutputRows(forPromptAt:)`` returns.
+    ///
+    /// - Parameter promptRow: A buffer row that opens a primary prompt. When
+    ///   nil, the newest command that has output is used.
+    /// - Returns: true when the output is selected. false when there is no
+    ///   such output, or while the alternate buffer is shown. The current
+    ///   selection does not change.
+    @discardableResult
+    public func selectSemanticCommandOutput(forPromptAt promptRow: Int? = nil) -> Bool {
+        withTerminal { terminal in
+            guard !terminal.isCurrentBufferAlternate,
+                  let rows = terminal.buffer.semanticCommandOutputRows(forPromptAt: promptRow) else {
+                return false
+            }
+            selection.select(rows: rows)
+            return true
+        }
+    }
+
 }
 
 /// Token bucket shared by macOS wheel and iOS finger-to-wheel reporting, and by the cursor keys
@@ -5245,6 +6394,12 @@ extension TerminalViewDelegate {
         request: KittyClipboardPermissionRequest
     ) -> KittyClipboardPermissionResult {
         .deny
+    }
+
+    public func progressReport(source: TerminalView, report: Terminal.ProgressReport) {
+    }
+
+    public func notification(source: TerminalView, title: String, body: String) {
     }
 }
 

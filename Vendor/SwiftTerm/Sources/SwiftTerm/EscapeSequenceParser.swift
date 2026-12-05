@@ -37,8 +37,8 @@ enum ParserState : UInt8 {
     case dcsIgnore
     case dcsIntermediate
     case dcsPassthrough
-    /// OSC 7501 ended with ESC and needs the next byte to complete ST.
-    case programStatusEscape
+    /// OSC 7501 or OSC 7577 ended with ESC and needs the next byte to complete ST.
+    case strictOscEscape
 }
 
 typealias cstring = [UInt8]
@@ -194,7 +194,13 @@ public final class TerminalOscObservation: Sendable {
 final class TerminalOscEventDispatcher: @unchecked Sendable {
     private struct Registration: Sendable {
         let id: UInt64
+        /// The OSC codes to observe, or nil for every code.
+        let codes: Set<Int>?
         let handler: @Sendable (TerminalOscEvent) -> Void
+
+        func accepts(_ code: Int) -> Bool {
+            codes?.contains(code) ?? true
+        }
     }
 
     private struct State {
@@ -206,22 +212,27 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
     private var state = State()
 #else
     private let state = Locked(State())
+    /// The number of registrations, so that `publish` can skip the lock
+    /// when there are no observers. Change it only while `state` is locked.
+    private let registrationCount = LockedCount()
     private let deliveryQueue = TerminalCallbackQueue(label: "org.tirania.SwiftTerm.osc-events")
 #endif
 
     func observe(
+        codes: Set<Int>? = nil,
         _ handler: @escaping @Sendable (TerminalOscEvent) -> Void
     ) -> TerminalOscObservation {
 #if SWIFTTERM_EMBEDDED
         let id = state.nextID
         state.nextID &+= 1
-        state.registrations.append(Registration(id: id, handler: handler))
+        state.registrations.append(Registration(id: id, codes: codes, handler: handler))
         return TerminalOscObservation { [self] in cancel(id: id) }
 #else
         let id = state.withLock { state in
             let id = state.nextID
             state.nextID &+= 1
-            state.registrations.append(Registration(id: id, handler: handler))
+            state.registrations.append(Registration(id: id, codes: codes, handler: handler))
+            registrationCount.store(state.registrations.count)
             return id
         }
 
@@ -232,10 +243,12 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
     }
 
     func publish(code: Int, payload: ArraySlice<UInt8>, cursor: Position) {
+        // Copy the payload only for the observers of this code.
 #if SWIFTTERM_EMBEDDED
-        let registrations = state.registrations
+        let registrations = state.registrations.filter { $0.accepts(code) }
 #else
-        let registrations = state.withLock { $0.registrations }
+        guard registrationCount.value > 0 else { return }
+        let registrations = state.withLock { $0.registrations.filter { $0.accepts(code) } }
 #endif
         guard !registrations.isEmpty else { return }
         let event = TerminalOscEvent(code: code, payload: Array(payload), cursor: cursor)
@@ -271,6 +284,7 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
 #else
         state.withLock { state in
             state.registrations.removeAll { $0.id == id }
+            registrationCount.store(state.registrations.count)
         }
 #endif
     }
@@ -457,7 +471,7 @@ final class EscapeSequenceParser {
         table.add (code: NonAsciiPrintable, state: .apcString, action: .oscPut, next: .apcString)
         // Use a separate state so normal input needs no pending-ST check.
         for code in UInt8(0)...NonAsciiPrintable {
-            table.add(code: code, state: .programStatusEscape,
+            table.add(code: code, state: .strictOscEscape,
                       action: .escDispatch, next: .ground)
         }
         return TransitionTable(table.table)
@@ -490,6 +504,7 @@ final class EscapeSequenceParser {
     var _osc: cstring
     var _oscLimitExceeded: Bool
     var _oscIgnoredPrefixBytes = false
+    var _oscStartedWithC1 = false
     var _apc: cstring
     var _apcLimitExceeded: Bool
     var _pars: CsiParameterStorage
@@ -513,14 +528,56 @@ final class EscapeSequenceParser {
     ///
     /// This default permits large payloads such as clipboard and inline-file commands.
     static let maximumOscBytes = 65 * 1024 * 1024
+    private enum StrictOscKind: UInt8 {
+        case none = 0
+        case programStatus = 1
+        case programResume = 2
+    }
+
     // Leave room for the two-byte OSC and two-byte ST framing. BEL and C1
     // framing use the same lower cap, as permitted by the protocol.
     static let maximumProgramStatusOscBytes = 4092
-    private static let programStatusOscPrefix: [UInt8] = [55, 53, 48, 49, 59]
 
     private static func isProgramStatusOsc(_ bytes: [UInt8]) -> Bool {
         bytes.count >= 5 && bytes[0] == 55 && bytes[1] == 53
             && bytes[2] == 48 && bytes[3] == 49 && bytes[4] == 59
+    }
+
+    // The protocol sets a minimum of 2048 bytes. The parser accepts a body of
+    // 8192 bytes maximum, plus the five-byte "7577;" prefix.
+    static let maximumProgramResumeOscBytes = 5 + 8192
+
+    private static func isProgramResumeOsc(_ bytes: [UInt8]) -> Bool {
+        bytes.count >= 5 && bytes[0] == 55 && bytes[1] == 53
+            && bytes[2] == 55 && bytes[3] == 55 && bytes[4] == 59
+    }
+
+    private static func isStrictFramedOsc(_ bytes: [UInt8]) -> Bool {
+        isProgramStatusOsc(bytes) || isProgramResumeOsc(bytes)
+    }
+
+    @inline(never)
+    private static func strictOscKindSlow(
+        osc: [UInt8],
+        appending range: Range<Int>,
+        from data: Span<UInt8>
+    ) -> StrictOscKind {
+        if osc.count >= 5 {
+            if isProgramStatusOsc(osc) { return .programStatus }
+            if isProgramResumeOsc(osc) { return .programResume }
+            return .none
+        }
+        guard osc.count + range.count >= 5 else { return .none }
+        @inline(__always)
+        func byteAt(_ index: Int) -> UInt8 {
+            index < osc.count ? osc[index] : data[range.lowerBound + index - osc.count]
+        }
+        guard byteAt(1) == 53, byteAt(4) == 59 else { return .none }
+        let b2 = byteAt(2)
+        let b3 = byteAt(3)
+        if b2 == 48 && b3 == 49 { return .programStatus }
+        if b2 == 55 && b3 == 55 { return .programResume }
+        return .none
     }
     /// An oversized OSC must not pin its peak allocation for the terminal's
     /// lifetime after the sequence ends.
@@ -604,8 +661,18 @@ final class EscapeSequenceParser {
 
     func dispatchCsi(code: UInt8, pars: CsiParameters, collect: cstring, _ terminal: Terminal) {
         switch code {
-        case 0x40: terminal.cmdInsertChars(pars, collect)       // @
-        case 0x41: terminal.cmdCursorUp(pars, collect)          // A
+        case 0x40:                                              // @
+            if collect.isEmpty {
+                terminal.cmdInsertChars(pars, collect)
+            } else if collect == [32] {
+                terminal.cmdScrollColumns(pars, left: true)     // SL
+            }
+        case 0x41:                                              // A
+            if collect.isEmpty {
+                terminal.cmdCursorUp(pars, collect)
+            } else if collect == [32] {
+                terminal.cmdScrollColumns(pars, left: false)    // SR
+            }
         case 0x42: terminal.cmdCursorDown(pars, collect)        // B
         case 0x43: terminal.cmdCursorForward(pars, collect)     // C
         case 0x44: terminal.cmdCursorBackward(pars, collect)    // D
@@ -648,6 +715,8 @@ final class EscapeSequenceParser {
         case 0x71:                                              // q
             if collect == [UInt8(ascii: ">")] {
                 terminal.cmdXTVERSION(pars, collect)
+            } else if collect.count == 1 && collect[0] == UInt8(ascii: "\"") {
+                terminal.cmdSelectCharacterProtection(pars)
             } else {
                 terminal.cmdSetCursorStyle(pars, collect)
             }
@@ -679,8 +748,17 @@ final class EscapeSequenceParser {
         case 0x79: terminal.cmdDECRQCRA(pars, collect)          // y
         case 0x7a: terminal.csiZ(pars, collect)                 // z (DECERA)
         case 0x7b: terminal.csiOpenBrace(pars, collect)         // {
+        case 0x7c:                                              // |
+            if collect == [UInt8(ascii: "*")] {
+                terminal.cmdSetLinesPerScreen(pars)             // DECSNLS
+            }
         case 0x7d: terminal.csiCloseBrace(pars, collect)        // }
-        case 0x7e: terminal.cmdDeleteColumns(pars, collect)     // ~
+        case 0x7e:                                              // ~
+            // DECDC is CSI Pn ' ~. Other intermediates, such as DECSSDT
+            // (CSI Ps $ ~), must not delete columns.
+            if collect == [UInt8(ascii: "'")] {
+                terminal.cmdDeleteColumns(pars, collect)
+            }
         default:
             let ch = Character(UnicodeScalar(code))
             terminal.log ("SwiftTerm: Unknown CSI Code (collect=\(collect) code=\(ch) pars=\(pars))")
@@ -699,6 +777,9 @@ final class EscapeSequenceParser {
             case 0x45: terminal.cmdNextLine()                   // E
             case 0x48: terminal.cmdTabSet()                     // H
             case 0x4d: terminal.reverseIndex()                  // M
+            case 0x5a: terminal.cmdSendDeviceAttributes(.empty, []) // Z (DECID)
+            case 0x56: terminal.cmdProtectedArea(start: true)   // V (SPA)
+            case 0x57: terminal.cmdProtectedArea(start: false)  // W (EPA)
             case 0x3d: terminal.cmdKeypadApplicationMode()      // =
             case 0x3e: terminal.cmdKeypadNumericMode()          // >
             case 0x63: terminal.cmdReset()                      // c
@@ -771,19 +852,23 @@ final class EscapeSequenceParser {
         case 8:    terminal.oscHyperlink(data)
         case 9:
             if !terminal.oscProgressReport(data) {
-                terminal.log ("SwiftTerm: Unknown OSC code: \(code)")
+                terminal.oscNotificationITerm2(data)
             }
         case 10:   terminal.oscSetColors(data, startAt: 0)
         case 11:   terminal.oscSetColors(data, startAt: 1)
         case 12:   terminal.oscSetColors(data, startAt: 2)
+        case 22:   terminal.oscMousePointerShape(data, terminator: terminator)
         case 52:   terminal.oscClipboard(data)
         case 104:  terminal.oscResetColor(data)
-        case 112:  terminal.tdel?.setCursorColor(source: terminal, color: nil)
+        case 110:  terminal.oscResetDynamicColor(foreground: true)
+        case 111:  terminal.oscResetDynamicColor(foreground: false)
+        case 112:  terminal.cursorColor = nil
         case 133:  terminal.oscSemanticPrompt(data)
         case 777:  terminal.oscNotification(data)
         case 1337: terminal.osciTerm2(data)
         case 5522: terminal.oscKittyClipboard(data)
         case 7501: terminal.oscProgramStatus(data, terminator: terminator)
+        case 7577: break // The parser sends OSC 7577 to observers only. It has no built-in handler.
         default:
             terminal.log ("SwiftTerm: Unknown OSC code: \(code)")
         }
@@ -831,6 +916,7 @@ final class EscapeSequenceParser {
         _osc = []
         _oscLimitExceeded = false
         _oscIgnoredPrefixBytes = false
+        _oscStartedWithC1 = false
         _apc = []
         _apcLimitExceeded = false
         _pars.reset()
@@ -885,12 +971,82 @@ final class EscapeSequenceParser {
         terminal.printStateReset()
     }
 
-    /// True when the tail of the accumulated OSC payload is an incomplete
+    /// The length of the CSI sequence at `start` (ESC included) when it is one
+    /// the parse loop may take in a single pass, else 0: ESC [, an optional
+    /// private prefix (< = > ?), digits with ; or : separators (no : first,
+    /// fewer separators than the parameter limit), intermediates (0x20-0x2f),
+    /// and a final byte (0x40-0x7e), all within `data`.
+    @inline(__always)
+    static func simpleCsiLength(_ data: Span<UInt8>, at start: Int) -> Int {
+        var j = start + 1
+        guard j < data.count, data[j] == 0x5b else { return 0 }
+        j += 1
+        guard j < data.count else { return 0 }
+        if data[j] >= 0x3c && data[j] <= 0x3f {
+            j += 1
+        } else if data[j] == 0x3a {
+            return 0
+        }
+        var separators = 0
+        while j < data.count {
+            let byte = data[j]
+            if byte >= 0x30 && byte <= 0x3b {
+                if byte >= 0x3a {
+                    separators += 1
+                    if separators >= maximumParameterCount { return 0 }
+                }
+                j += 1
+            } else {
+                break
+            }
+        }
+        while j < data.count && data[j] >= 0x20 && data[j] <= 0x2f {
+            j += 1
+        }
+        guard j < data.count, data[j] >= 0x40 && data[j] <= 0x7e else { return 0 }
+        return j - start + 1
+    }
+
+    /// Collects and dispatches the CSI sequence at `start`, `length` bytes that
+    /// ``simpleCsiLength(_:at:)`` measured, into the buffers the table's clear
+    /// has just emptied, as the table's collect and parameter actions would.
+    /// Out of line, so the parse loop compiles as it did before for every byte
+    /// that doesn't get here.
+    @inline(never)
+    func dispatchWholeCsi(_ data: Span<UInt8>, at start: Int, length: Int,
+                          pars: inout CsiParameterStorage, parsColonMask: inout UInt64,
+                          collect: inout cstring, _ terminal: Terminal)
+    {
+        let final = start + length - 1
+        var j = start + 2
+        while j < final {
+            let byte = data[j]
+            if byte >= 0x30 && byte <= 0x39 {
+                pars.accumulateDigit(byte)
+            } else if byte == 0x3b || byte == 0x3a {
+                if byte == 0x3a {
+                    parsColonMask |= UInt64(1) << UInt64(pars.count - 1)
+                }
+                pars.append(0)
+            } else {
+                collect.append(byte)
+            }
+            j += 1
+        }
+        let code = data[final]
+        // cmdCharAttributes is the only reader of separator type.
+        if code == 0x6d { _parsColonMask = parsColonMask }
+        pars.withView { view in
+            dispatchCsi(code: code, pars: view, collect: collect, terminal)
+        }
+    }
+
+    /// True when the tail of an accumulated OSC or APC payload is an incomplete
     /// UTF-8 scalar, so the next byte is a continuation byte rather than a
     /// C1 string terminator.
-    static func oscExpectsUTF8Continuation(_ osc: [UInt8]) -> Bool {
+    static func stringExpectsUTF8Continuation(_ payload: [UInt8]) -> Bool {
         var continuationCount = 0
-        for byte in osc.reversed() {
+        for byte in payload.reversed() {
             if byte >= 0x80 && byte <= 0xbf {
                 continuationCount += 1
                 if continuationCount == 3 { return false }
@@ -909,6 +1065,7 @@ final class EscapeSequenceParser {
     @inline(never)
     func dispatchAccumulatedOsc(_ osc: [UInt8], limitExceeded: Bool,
                                 ignoredPrefixBytes: Bool = false,
+                                startedWithC1: Bool = false,
                                 terminator: UInt8 = 0x1b, _ terminal: Terminal) {
         guard !limitExceeded, !osc.isEmpty else { return }
         let oscCode: Int?
@@ -924,6 +1081,12 @@ final class EscapeSequenceParser {
             if oscCode == 7501 {
                 guard !ignoredPrefixBytes, Self.isProgramStatusOsc(osc),
                       osc.count <= Self.maximumProgramStatusOscBytes else { return }
+            } else if oscCode == 7577 {
+                guard !ignoredPrefixBytes,
+                      !startedWithC1,
+                      Self.isProgramResumeOsc(osc),
+                      osc.count <= Self.maximumProgramResumeOscBytes,
+                      terminator == 0x07 || terminator == 0x1b else { return }
             }
             dispatchOsc(code: oscCode, data: content, terminator: terminator, terminal)
         }
@@ -932,6 +1095,45 @@ final class EscapeSequenceParser {
     @inline(never)
     private func startOsc(_ osc: inout [UInt8], _ limitExceeded: inout Bool) {
         Self.resetOsc(&osc, &limitExceeded)
+    }
+
+    // After the strict OSC size limit, keep the code prefix and up to four tail
+    // bytes in existing storage so C1 ST stays distinct from UTF-8 continuations.
+    @inline(never)
+    private static func retainDroppedOscTail(
+        _ range: Range<Int>,
+        data: Span<UInt8>,
+        kind: StrictOscKind,
+        to osc: inout [UInt8]
+    ) {
+        guard !range.isEmpty else { return }
+        let rangeKeep = min(4, range.count)
+        let oscKeep = min(osc.count, 4 - rangeKeep)
+        let oscTailStart = osc.count - oscKeep
+        let t0: UInt8 = oscKeep > 0 ? osc[oscTailStart] : 0
+        let t1: UInt8 = oscKeep > 1 ? osc[oscTailStart + 1] : 0
+        let t2: UInt8 = oscKeep > 2 ? osc[oscTailStart + 2] : 0
+
+        osc.removeAll(keepingCapacity: true)
+        if osc.capacity < 9 {
+            osc.reserveCapacity(9)
+        }
+        osc.append(55)
+        osc.append(53)
+        if kind == .programStatus {
+            osc.append(48)
+            osc.append(49)
+        } else {
+            osc.append(55)
+            osc.append(55)
+        }
+        osc.append(59)
+        if oscKeep > 0 { osc.append(t0) }
+        if oscKeep > 1 { osc.append(t1) }
+        if oscKeep > 2 { osc.append(t2) }
+        for index in (range.upperBound - rangeKeep)..<range.upperBound {
+            osc.append(data[index])
+        }
     }
 
     @inline(__always)
@@ -950,52 +1152,36 @@ final class EscapeSequenceParser {
             }
         }
         @inline(__always)
-        func isProgramStatusOscAfterAppending(_ range: Range<Int>, to osc: [UInt8]) -> Bool {
+        func strictOscKindAfterAppending(_ range: Range<Int>, to osc: [UInt8]) -> StrictOscKind {
             if osc.isEmpty {
-                guard !range.isEmpty, data[range.lowerBound] == UInt8(ascii: "7") else { return false }
+                guard !range.isEmpty, data[range.lowerBound] == UInt8(ascii: "7") else { return .none }
             } else {
-                guard osc[0] == UInt8(ascii: "7") else { return false }
+                guard osc[0] == UInt8(ascii: "7") else { return .none }
             }
-            if osc.count >= 5 {
-                return EscapeSequenceParser.isProgramStatusOsc(osc)
-            }
-            guard osc.count + range.count >= 5 else { return false }
-            for index in 0..<5 {
-                let byte = index < osc.count
-                    ? osc[index]
-                    : data[range.lowerBound + index - osc.count]
-                guard byte == EscapeSequenceParser.programStatusOscPrefix[index] else { return false }
-            }
-            return true
-        }
-
-        // After the status size limit, keep the code prefix and enough tail
-        // bytes to distinguish C1 ST from a UTF-8 continuation byte.
-        func retainDroppedOscTail(_ range: Range<Int>, to osc: inout [UInt8]) {
-            guard !range.isEmpty else { return }
-            var tail = EscapeSequenceParser.programStatusOscPrefix
-            tail.append(contentsOf: osc.suffix(max(0, 4 - range.count)))
-            appendBytes(max(range.lowerBound, range.upperBound - 4)..<range.upperBound, to: &tail)
-            osc = tail
+            return EscapeSequenceParser.strictOscKindSlow(osc: osc, appending: range, from: data)
         }
 
         if oscLimitExceeded {
             if EscapeSequenceParser.isProgramStatusOsc(osc) {
-                retainDroppedOscTail(range, to: &osc)
+                EscapeSequenceParser.retainDroppedOscTail(range, data: data, kind: .programStatus, to: &osc)
+            } else if EscapeSequenceParser.isProgramResumeOsc(osc) {
+                EscapeSequenceParser.retainDroppedOscTail(range, data: data, kind: .programResume, to: &osc)
             }
             return
         }
         // Inspect the prefix before allocation. Keep one append for
         // other OSC commands, including a prefix split across feeds.
-        let isProgramStatus = isProgramStatusOscAfterAppending(range, to: osc)
-        let limit = isProgramStatus
-            ? min(maximumOscBytes, EscapeSequenceParser.maximumProgramStatusOscBytes)
-            : maximumOscBytes
+        let strictKind = strictOscKindAfterAppending(range, to: osc)
+        let limit = strictKind == .none
+            ? maximumOscBytes
+            : min(maximumOscBytes, strictKind == .programStatus
+                ? EscapeSequenceParser.maximumProgramStatusOscBytes
+                : EscapeSequenceParser.maximumProgramResumeOscBytes)
         let remaining = limit - osc.count
         if range.count > remaining {
             oscLimitExceeded = true
-            if isProgramStatus {
-                retainDroppedOscTail(range, to: &osc)
+            if strictKind != .none {
+                EscapeSequenceParser.retainDroppedOscTail(range, data: data, kind: strictKind, to: &osc)
             } else if remaining > 0 {
                 appendBytes(range.lowerBound..<(range.lowerBound + remaining), to: &osc)
             }
@@ -1008,23 +1194,51 @@ final class EscapeSequenceParser {
     }
 
     @inline(never)
+    private func consumeLeadingOscBytes(
+        _ data: Span<UInt8>,
+        from start: Int,
+        osc: inout [UInt8],
+        limitExceeded: inout Bool,
+        _ terminal: Terminal
+    ) -> Int {
+        var i = start
+        let end = data.count
+        while i < end, data[i] >= 0x80, data[i] < 0xa0, data[i] != 0x9c,
+              limitExceeded || EscapeSequenceParser.isStrictFramedOsc(osc)
+                  || EscapeSequenceParser.stringExpectsUTF8Continuation(osc) {
+            appendOscBytes(i..<(i + 1), data: data, to: &osc, &limitExceeded, terminal)
+            i += 1
+        }
+        return i
+    }
+
+    @inline(never)
     private func appendIgnoredOscByte(_ data: Span<UInt8>, at index: Int,
                                       osc: inout [UInt8], limitExceeded: inout Bool,
-                                      _ terminal: Terminal) -> Bool {
-        guard Self.isProgramStatusOsc(osc) else { return false }
-        appendOscBytes(index..<(index + 1), data: data,
+                                      _ terminal: Terminal) -> Int {
+        guard Self.isStrictFramedOsc(osc) else { return 0 }
+        var end = index + 1
+        // Keep following 0x80-0x9f bytes (except C1 ST 0x9c) in the OSC payload
+        // so chunk splits and embedded C0 bytes match single-feed scanning.
+        while end < data.count {
+            let byte = data[end]
+            guard byte >= 0x80, byte < 0xa0, byte != 0x9c else { break }
+            end += 1
+        }
+        appendOscBytes(index..<end, data: data,
                        to: &osc, &limitExceeded, terminal)
-        return true
+        return end - index
     }
 
     // Keep string scanning outside the per-byte parser loop.
     @inline(never)
     private func consumeOscRun(_ data: Span<UInt8>, from i: Int,
                                osc: inout [UInt8], limitExceeded: inout Bool,
-                               ignoredPrefixBytes: Bool, _ terminal: Terminal) -> (Int, Bool) {
+                               ignoredPrefixBytes: Bool, startedWithC1: Bool,
+                               _ terminal: Terminal) -> (Int, Bool) {
         var j: Int
         var c1Terminated = false
-        if limitExceeded && !EscapeSequenceParser.isProgramStatusOsc(osc) {
+        if limitExceeded && !EscapeSequenceParser.isStrictFramedOsc(osc) {
             // Preserve the discard mode of other OSC commands.
             j = ByteRunScanner.firstC0Byte(in: data, from: i)
         } else {
@@ -1037,8 +1251,8 @@ final class EscapeSequenceParser {
                 guard j < data.count, data[j] == 0x9c else { break }
                 appendOscBytes(appendedThrough..<j, data: data, to: &osc, &limitExceeded, terminal)
                 appendedThrough = j
-                guard (limitExceeded && !EscapeSequenceParser.isProgramStatusOsc(osc))
-                        || EscapeSequenceParser.oscExpectsUTF8Continuation(osc)
+                guard (limitExceeded && !EscapeSequenceParser.isStrictFramedOsc(osc))
+                        || EscapeSequenceParser.stringExpectsUTF8Continuation(osc)
                 else {
                     c1Terminated = true
                     break
@@ -1046,7 +1260,7 @@ final class EscapeSequenceParser {
                 appendOscBytes(j..<(j + 1), data: data, to: &osc, &limitExceeded, terminal)
                 appendedThrough = j + 1
                 searchStart = j + 1
-                if limitExceeded && !EscapeSequenceParser.isProgramStatusOsc(osc) {
+                if limitExceeded && !EscapeSequenceParser.isStrictFramedOsc(osc) {
                     j = ByteRunScanner.firstC0Byte(in: data, from: searchStart)
                     break
                 }
@@ -1056,15 +1270,16 @@ final class EscapeSequenceParser {
         if c1Terminated {
             dispatchAccumulatedOsc(osc, limitExceeded: limitExceeded,
                                    ignoredPrefixBytes: ignoredPrefixBytes,
+                                   startedWithC1: startedWithC1,
                                    terminator: 0x9c, terminal)
         }
         return (j, c1Terminated)
     }
 
-    // Keep status framing and dispatch outside the per-byte parser loop.
+    // Keep strict OSC framing and dispatch outside the per-byte parser loop.
     @inline(never)
-    private func finishProgramStatusSt(_ code: UInt8, osc: inout [UInt8],
-                                       limitExceeded: inout Bool, _ terminal: Terminal) -> Bool {
+    private func finishStrictOscSt(_ code: UInt8, osc: inout [UInt8],
+                                   limitExceeded: inout Bool, _ terminal: Terminal) -> Bool {
         guard code == UInt8(ascii: "\\") else {
             EscapeSequenceParser.resetOsc(&osc, &limitExceeded)
             self.currentState = .escape
@@ -1098,6 +1313,8 @@ final class EscapeSequenceParser {
             }
         }
 #endif
+        // One reference for the parse call. Print and line feed borrow it.
+        var activeBuffer = terminal._buffer
         var code : UInt8 = 0
         var transition : UInt8 = 0
         var error = false
@@ -1110,6 +1327,8 @@ final class EscapeSequenceParser {
         self._oscLimitExceeded = false
         var oscIgnoredPrefixBytes = self._oscIgnoredPrefixBytes
         self._oscIgnoredPrefixBytes = false
+        var oscStartedWithC1 = self._oscStartedWithC1
+        self._oscStartedWithC1 = false
         var apc = self._apc
         self._apc = []
         var apcLimitExceeded = self._apcLimitExceeded
@@ -1162,9 +1381,20 @@ final class EscapeSequenceParser {
         // process input string
         var i = 0
         let end = data.count
-        var input = data
-        while !input.isEmpty {
-            code = input[0]
+        // A read from the host can end in the middle of a UTF-8 scalar in an OSC or APC payload, so this chunk starts with its continuation bytes.
+        // The table would take 0x80-0x9f for C1 controls, abort the sequence and print the rest of its payload on screen.
+        // Within a chunk the `oscPut` run already keeps them as payload, and 0x9c is routed there by the table, so the remaining continuation bytes are kept here.
+        // These run once per chunk rather than in the loop: a per-byte check slows ordinary ESC and CSI input.
+        if currentState == ParserState.oscString.rawValue, i < end, data[i] >= 0x80, data[i] < 0xa0 {
+            i = consumeLeadingOscBytes(data, from: i, osc: &osc, limitExceeded: &oscLimitExceeded, terminal)
+        } else if currentState == ParserState.apcString.rawValue {
+            while i < end, data[i] >= 0x80, data[i] < 0xa0, data[i] != 0x9c, apcLimitExceeded || EscapeSequenceParser.stringExpectsUTF8Continuation(apc) {
+                appendApcBytes(i..<(i + 1), to: &apc, &apcLimitExceeded)
+                i += 1
+            }
+        }
+        while i < end {
+            code = data[i]
 
             // 1f..80 are printable ascii characters
             // c2..f3 are valid utf8 beginning of sequence elements, and most importantly,
@@ -1174,9 +1404,7 @@ final class EscapeSequenceParser {
             // we are in the middle of things (force a small reading buffer to see more easily)
             if currentState == ParserState.ground.rawValue && code > 0x1f  { // }(code > 0x1f && code < 0x80 || (code > 0xc2 && code < 0xf3)) {
                 print = (~print != 0) ? print : i
-                let next = ByteRunScanner.firstC0Byte(in: data, from: i)
-                input = input.extracting(droppingFirst: next - i)
-                i = next
+                i = ByteRunScanner.firstC0Byte(in: data, from: i + 1)
                 continue;
             }
             
@@ -1185,7 +1413,6 @@ final class EscapeSequenceParser {
                 if !parameterLimitExceeded {
                     pars.accumulateDigit(code)
                 }
-                input = input.extracting(droppingFirst: 1)
                 i += 1
                 continue
             }
@@ -1199,22 +1426,30 @@ final class EscapeSequenceParser {
                 print = (~print != 0) ? print : i
             case .execute:
                 if ~print != 0 {
-                    terminal.handlePrintBorrowed(data.extracting(print..<i))
+                    terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
                 }
-                dispatchExecute(code: code, terminal)
+                if code >= 10 && code <= 12 {
+                    // LF, VT, and FF are all a basic line feed.
+                    terminal.cmdLineFeedBasic(activeBuffer: &activeBuffer)
+                } else {
+                    dispatchExecute(code: code, terminal)
+                }
             case .ignore:
                 if currentState == ParserState.oscString.rawValue {
-                    // Keep these bytes and count them towards the status
+                    // Keep these bytes and count them towards the strict OSC
                     // limit. Other OSC commands ignore them.
-                    if !appendIgnoredOscByte(data, at: i, osc: &osc,
-                                             limitExceeded: &oscLimitExceeded, terminal) {
+                    let kept = appendIgnoredOscByte(data, at: i, osc: &osc,
+                                                    limitExceeded: &oscLimitExceeded, terminal)
+                    if kept > 0 {
+                        consumed = kept
+                    } else {
                         oscIgnoredPrefixBytes = true
                     }
                 }
                 // handle leftover print or dcs chars
                 if ~print != 0 {
-                    terminal.handlePrintBorrowed(data.extracting(print..<i))
+                    terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
                 } else if ~dcs != 0 {
                     dcsHandler?.put(data: ownedSlice(dcs..<i))
@@ -1282,9 +1517,9 @@ final class EscapeSequenceParser {
                     pars.accumulateDigit(code)
                 }
             case .escDispatch:
-                if currentState == ParserState.programStatusEscape.rawValue {
-                    let complete = finishProgramStatusSt(code, osc: &osc,
-                                                        limitExceeded: &oscLimitExceeded, terminal)
+                if currentState == ParserState.strictOscEscape.rawValue {
+                    let complete = finishStrictOscSt(code, osc: &osc,
+                                                     limitExceeded: &oscLimitExceeded, terminal)
                     let nextState = complete ? ParserState.ground : ParserState.escape
                     transition = (transition & 0xf0) | nextState.rawValue
                     consumed = complete ? 1 : 0
@@ -1295,11 +1530,12 @@ final class EscapeSequenceParser {
                 collect.append (code)
             case .clear:
                 if ~print != 0 {
-                    terminal.handlePrintBorrowed(data.extracting(print..<i))
+                    terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
                 }
                 EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
                 oscIgnoredPrefixBytes = false
+                oscStartedWithC1 = false
                 EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 pars.reset()
                 parsColonMask = 0
@@ -1307,6 +1543,24 @@ final class EscapeSequenceParser {
                 parameterLimitExceeded = false
                 dcs = -1
                 terminal.printStateReset()
+                // An ESC that starts a whole CSI sequence, as most SGR, cursor
+                // and erase commands are, gets the rest of the table's actions
+                // in one pass: the clear for the [ is the one just done, then
+                // collect, parameter and dispatch, back to ground. In every
+                // state whose ESC clears, it goes to escape, and escape's [
+                // clears again into CSI entry, so the state before it doesn't
+                // matter. Anything the table treats otherwise (controls inside,
+                // a prefix after parameters, too many parameters, the end of
+                // this chunk) goes on byte by byte from the escape state.
+                if code == 0x1b {
+                    let length = EscapeSequenceParser.simpleCsiLength(data, at: i)
+                    if length > 0 {
+                        dispatchWholeCsi(data, at: i, length: length, pars: &pars,
+                                         parsColonMask: &parsColonMask, collect: &collect, terminal)
+                        transition = (transition & 0xf0) | ParserState.ground.rawValue
+                        consumed = length
+                    }
+                }
             case .dcsHook:
                 // A handler from an earlier, unterminated DCS must not survive
                 // into this one, or it answers a sequence that is not its own.
@@ -1337,6 +1591,8 @@ final class EscapeSequenceParser {
                     transition |= ParserState.escape.rawValue
                 }
                 EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
+                oscIgnoredPrefixBytes = false
+                oscStartedWithC1 = false
                 EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 pars.reset()
                 parsColonMask = 0
@@ -1346,7 +1602,7 @@ final class EscapeSequenceParser {
                 terminal.printStateReset()
             case .oscStart:
                 if ~print != 0 {
-                    terminal.handlePrintBorrowed(data.extracting(print..<i))
+                    terminal.handlePrintBorrowed(data.extracting(print..<i), activeBuffer: &activeBuffer)
                     print = -1
                 }
                 let nextState = transition & 15
@@ -1356,6 +1612,7 @@ final class EscapeSequenceParser {
                 } else {
                     startOsc(&osc, &oscLimitExceeded)
                     oscIgnoredPrefixBytes = false
+                    oscStartedWithC1 = code == 0x9d
                 }
             case .oscPut:
                 var j: Int
@@ -1366,7 +1623,8 @@ final class EscapeSequenceParser {
                 } else {
                     (j, c1Terminated) = consumeOscRun(data, from: i, osc: &osc,
                                                     limitExceeded: &oscLimitExceeded,
-                                                    ignoredPrefixBytes: oscIgnoredPrefixBytes, terminal)
+                                                    ignoredPrefixBytes: oscIgnoredPrefixBytes,
+                                                    startedWithC1: oscStartedWithC1, terminal)
                     if c1Terminated {
                         endStringSequence(
                             osc: &osc,
@@ -1379,6 +1637,8 @@ final class EscapeSequenceParser {
                             parameterLimitExceeded: &parameterLimitExceeded,
                             dcs: &dcs,
                             terminal)
+                        oscIgnoredPrefixBytes = false
+                        oscStartedWithC1 = false
                         transition = (transition & 0xf0) | ParserState.ground.rawValue
                     }
                 }
@@ -1393,24 +1653,28 @@ final class EscapeSequenceParser {
                 } else {
                     if code != ControlCodes.CAN && code != ControlCodes.SUB {
                         if code == 0x1b, !oscLimitExceeded,
-                           !oscIgnoredPrefixBytes, EscapeSequenceParser.isProgramStatusOsc(osc) {
-                            transition = (transition & 0xf0) | ParserState.programStatusEscape.rawValue
+                           !oscIgnoredPrefixBytes,
+                           EscapeSequenceParser.isStrictFramedOsc(osc),
+                           !(oscStartedWithC1 && EscapeSequenceParser.isProgramResumeOsc(osc)) {
+                            transition = (transition & 0xf0) | ParserState.strictOscEscape.rawValue
                         } else {
                             dispatchAccumulatedOsc(osc, limitExceeded: oscLimitExceeded,
                                                    ignoredPrefixBytes: oscIgnoredPrefixBytes,
+                                                   startedWithC1: oscStartedWithC1,
                                                    terminator: code, terminal)
                         }
                     }
                 }
                 if code == 0x1b {
-                    if transition & 0x0f != ParserState.programStatusEscape.rawValue {
+                    if transition & 0x0f != ParserState.strictOscEscape.rawValue {
                         transition = (transition & 0xf0) | ParserState.escape.rawValue
                     }
                 }
-                if transition & 0x0f != ParserState.programStatusEscape.rawValue {
+                if transition & 0x0f != ParserState.strictOscEscape.rawValue {
                     EscapeSequenceParser.resetOsc (&osc, &oscLimitExceeded)
                 }
                 oscIgnoredPrefixBytes = false
+                oscStartedWithC1 = false
                 EscapeSequenceParser.resetApc (&apc, &apcLimitExceeded)
                 pars.reset()
                 parsColonMask = 0
@@ -1422,12 +1686,11 @@ final class EscapeSequenceParser {
                 break
             }
             currentState = transition & 15
-            input = input.extracting(droppingFirst: consumed)
             i += consumed
         }
         // push leftover pushable buffers to terminal
         if currentState == ParserState.ground.rawValue && (~print != 0) {
-            terminal.handlePrintBorrowed(data.extracting(print..<end))
+            terminal.handlePrintBorrowed(data.extracting(print..<end), activeBuffer: &activeBuffer)
         } else if currentState == ParserState.dcsPassthrough.rawValue && (~dcs != 0) && dcsHandler != nil {
             dcsHandler!.put(data: ownedSlice(dcs..<end))
         }
@@ -1442,6 +1705,7 @@ final class EscapeSequenceParser {
         _osc = osc
         _oscLimitExceeded = oscLimitExceeded
         _oscIgnoredPrefixBytes = oscIgnoredPrefixBytes
+        _oscStartedWithC1 = oscStartedWithC1
         _apc = apc
         _apcLimitExceeded = apcLimitExceeded
         _collect = collect

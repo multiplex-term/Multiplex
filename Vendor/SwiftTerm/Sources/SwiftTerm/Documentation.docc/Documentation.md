@@ -42,6 +42,13 @@ The UIKit ``TerminalView`` is an embeddable `UIScrollView` subclass that uses th
 same ``TerminalViewDelegate`` protocol. Since iOS does not support local processes,
 the typical use case is connecting the terminal to a remote host via SSH.
 
+### Terminals that run elsewhere
+
+`TerminalRenderView` draws a terminal whose emulator runs in another process
+or on another machine, with the renderer of ``TerminalView``. On macOS,
+``TerminalKeyboardRouter`` gives such a view the keyboard behavior of
+``TerminalView``. See <doc:ExternalRendering>.
+
 ### Headless
 
 ``HeadlessTerminal`` runs a local process without any UI, useful for scripting,
@@ -50,6 +57,7 @@ testing, and screen-scraping terminal output.
 ### Features
 
 - Unicode rendering including Emoji, combining characters, and grapheme clusters
+- Ordered user-configured fallback fonts across normal, bold, italic, and bold-italic faces on Apple views (``TerminalView/fallbackFonts`` and ``TerminalRenderView/fallbackFonts``) — see <doc:Customization>
 - Bidirectional text (Arabic, Hebrew) following the [terminal-wg BiDi recommendation](https://terminal-wg.pages.freedesktop.org/bidi/), with Arabic contextual shaping — see <doc:BiDi>
 - Colors: ANSI, 256-color, and TrueColor
 - Text attributes: bold, italic, underline, strikethrough, dim/faint, blink, inverse
@@ -80,6 +88,19 @@ testing, and screen-scraping terminal output.
 - <doc:AdoptingTheRenderLoop>
 - ``TerminalView``
 - ``TerminalViewDelegate``
+
+### Remote and External Rendering
+
+- <doc:ExternalRendering>
+- ``TerminalRowStore``
+- ``TerminalExternalFrameSource``
+- ``TerminalExternalFrame``
+- ``TerminalExternalSelection``
+- ``TerminalExternalImage``
+- ``TerminalKeyboardRouter``
+- ``TerminalKeyboardHost``
+- ``TerminalKeyboardModes``
+- ``TerminalKeyEvent``
 
 ### Running Local Processes
 
@@ -119,6 +140,7 @@ testing, and screen-scraping terminal output.
 - <doc:SSHIntegration>
 - <doc:PortableBuilds>
 - <doc:PortableHosting>
+- <doc:ExternalRendering>
 
 ### Terminal Delegate
 
@@ -162,6 +184,7 @@ testing, and screen-scraping terminal output.
 ### GPU Rendering
 
 - ``MetalBufferingMode``
+- ``MetalTextBlending``
 - ``MetalError``
 
 ### Graphics
