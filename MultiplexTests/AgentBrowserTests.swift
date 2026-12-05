@@ -725,6 +725,148 @@ final class AgentBrowserTests: XCTestCase {
         }
     }
 
+    /// A statement-style `eval` (`return …`) fails to compile as an
+    /// expression first, and WebKit reports that to the window: the console
+    /// filled with a sourceless "Script error." per eval. The driver drops
+    /// it; a page's own errors stay.
+    @MainActor
+    func testEvalCompileFailureLeavesNoConsoleError() async throws {
+        let event = "mpx-console-test"
+        let configuration = WKWebViewConfiguration()
+        let content = configuration.userContentController
+        content.addUserScript(WKUserScript(
+            source: AgentBrowserScript.helper(consoleEvent: event),
+            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: AgentBrowserService.helperWorld
+        ))
+        content.addUserScript(WKUserScript(
+            source: AgentBrowserScript.consoleHook(consoleEvent: event),
+            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page
+        ))
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+        webView.loadHTMLString(
+            "<!DOCTYPE html><title>t</title><script>console.log('page')</script>",
+            baseURL: URL(string: "http://localhost:5173/")
+        )
+        func helper(_ name: String, _ args: String = "{}") async throws -> JSONValue {
+            let raw = try await webView.callAsyncJavaScript(
+                AgentBrowserScript.callBody, arguments: ["name": name, "argsJSON": args],
+                in: nil, contentWorld: AgentBrowserService.helperWorld
+            )
+            // No document (or no helper) yet: null, and the polls look again.
+            guard let text = raw as? String else { return .null }
+            return try XCTUnwrap(JSONValue.parse(text))["ok"] ?? .null
+        }
+        func waitFor(_ done: () async throws -> Bool) async throws {
+            for _ in 0..<100 {
+                if try await done() { return }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        func consoleTexts() async throws -> [String] {
+            guard case .array(let entries)? = try await helper("console")["entries"] else { return [] }
+            return entries.compactMap { $0["text"]?.stringValue }
+        }
+        try await waitFor { try await consoleTexts().count == 1 }
+        let loaded = try await consoleTexts()
+        XCTAssertEqual(loaded, ["page"])
+
+        // What the driver does: the expression body fails to compile…
+        let started = (Date().timeIntervalSince1970 * 1000).rounded(.down)
+        let bodies = AgentBrowserScript.evalBodies("return 1 + 1")
+        do {
+            _ = try await webView.callAsyncJavaScript(bodies[0], arguments: [:], in: nil, contentWorld: .page)
+            XCTFail("a `return` must not compile as an expression")
+        } catch {}
+        // …and WebKit has reported it to the window by the time it says so.
+        let reported = try await consoleTexts()
+        XCTAssertEqual(reported, ["page", "Script error."])
+        _ = try await helper("dropEvalCompileError", #"{"since":\#(started)}"#)
+        let cleaned = try await consoleTexts()
+        XCTAssertEqual(cleaned, ["page"])
+
+        // Source that compiles as neither body: each failure is dropped.
+        for body in AgentBrowserScript.evalBodies("return (") {
+            do {
+                _ = try await webView.callAsyncJavaScript(body, arguments: [:], in: nil, contentWorld: .page)
+                XCTFail("`return (` must not compile")
+            } catch {}
+            _ = try await helper("dropEvalCompileError", #"{"since":\#(started)}"#)
+        }
+        let neither = try await consoleTexts()
+        XCTAssertEqual(neither, ["page"])
+
+        // A page error with a source (an inline script's is the document)
+        // is never taken for the eval's.
+        _ = try await webView.callAsyncJavaScript(
+            """
+            const s = document.createElement("script");
+            s.textContent = "throw new Error('boom')";
+            document.body.appendChild(s);
+            """, arguments: [:], in: nil, contentWorld: .page
+        )
+        try await waitFor { try await consoleTexts().count == 2 }
+        let dropped = try await helper("dropEvalCompileError", #"{"since":\#(started)}"#)
+        XCTAssertEqual(dropped["dropped"], .bool(false))
+        let kept = try await consoleTexts()
+        XCTAssertEqual(kept.count, 2, "\(kept)")
+    }
+
+    /// A hidden agent tab's `fill` made WebKit start an input session: the
+    /// page took first responder from the terminal and raised its keyboard
+    /// over a locked one. Hidden, the web view refuses; on screen (with no
+    /// agent request running) the page may still take it.
+    @MainActor
+    func testHiddenAgentTabNeverTakesTheKeyboard() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        window.windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let terminal = UITextField(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+        root.view.addSubview(terminal)
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: AgentBrowserScript.helper(consoleEvent: "mpx-console-test"),
+            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: AgentBrowserService.helperWorld
+        ))
+        let frame = CGRect(x: 0, y: 100, width: 400, height: 600)
+        let webView = ViewportWebView(frame: frame, configuration: configuration)
+        let pane = UIView(frame: frame)
+        pane.addSubview(webView)
+        root.view.addSubview(pane)
+        pane.isHidden = true
+        webView.loadHTMLString("<!DOCTYPE html><input id=a><input id=b>", baseURL: URL(string: "http://localhost:5173/"))
+        func fill(_ ref: String, _ text: String) async throws -> String? {
+            XCTAssertTrue(terminal.becomeFirstResponder())
+            let raw = try await webView.callAsyncJavaScript(
+                AgentBrowserScript.callBody,
+                arguments: ["name": "fill", "argsJSON": #"{"ref":"\#(ref)","text":"\#(text)"}"#],
+                in: nil, contentWorld: AgentBrowserService.helperWorld
+            )
+            try await Task.sleep(for: .milliseconds(300))
+            return raw as? String
+        }
+        for _ in 0..<100 where webView.isLoading || webView.url == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        var answer: String?
+        for _ in 0..<40 {
+            answer = try await fill("#a", "hidden")
+            if answer != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(answer.flatMap(JSONValue.parse)?["ok"]?["value"], .string("hidden"))
+        XCTAssertTrue(terminal.isFirstResponder, "a hidden tab's fill took the keyboard")
+        XCTAssertFalse(webView.mayTakeKeyboard)
+
+        pane.isHidden = false
+        XCTAssertTrue(webView.mayTakeKeyboard)
+        // A fresh focus (another field): WebKit asks again, and may.
+        _ = try await fill("#b", "shown")
+        XCTAssertFalse(terminal.isFirstResponder, "the gate refused an on-screen page")
+    }
+
     /// The load and `wait` polls sleep between looks. Cancelled, the sleep
     /// returns at once; a poll that ignored that span on the main actor
     /// until its deadline.

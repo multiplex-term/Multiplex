@@ -47,6 +47,8 @@ enum AgentBrowserDriver {
         var trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix(";") { trimmed.removeLast() }
         var lastError = ""
+        // The helper's console clock: entries carry the page's `Date.now()`.
+        let started = (Date().timeIntervalSince1970 * 1000).rounded(.down)
         for body in AgentBrowserScript.evalBodies(trimmed) {
             do {
                 let raw = try await controller.webView.callAsyncJavaScript(
@@ -72,6 +74,10 @@ enum AgentBrowserDriver {
                 // here means the body did not compile and nothing ran. Only
                 // that earns the statement-body retry.
                 guard lastError.contains("SyntaxError") else { break }
+                // WebKit also reported that compile failure to the window,
+                // and the console listener recorded it as a page error. Not
+                // the page's: drop it (both bodies' when neither compiles).
+                _ = await helper(controller, "dropEvalCompileError", .object(["since": .number(started)]))
             }
         }
         return .failure(.script(lastError))

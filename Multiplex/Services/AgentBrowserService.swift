@@ -236,7 +236,9 @@ final class AgentBrowserService {
             break
         }
         return await withTab(hostID, params) { tab in
-            await self.perform(method, on: tab, host: host, params: params)
+            await tab.controller.drivenByAgent {
+                await self.perform(method, on: tab, host: host, params: params)
+            }
         }
     }
 
@@ -368,11 +370,13 @@ final class AgentBrowserService {
         if params["newTab"]?.boolValue != true, let existing = target(host.id, named: named) {
             if let error = await forwardIfLoopback(offer.url, hostID: host.id) { return .failure(error) }
             if let error = gone(existing) { return .failure(error) }
-            existing.controller.load(offer)
             hosts[host.id]?.lastUsed = existing.handle
             let verdict = focus ? requestFocus(host.id) : nil
             if verdict == .allow { workspace.focusTab(id: existing.tabID) }
-            await AgentBrowserDriver.settle(existing.controller)
+            await existing.controller.drivenByAgent {
+                existing.controller.load(offer)
+                await AgentBrowserDriver.settle(existing.controller)
+            }
             return pageResult(existing, focus: verdict)
         }
         // `--tab t9` names a tab to load into; opening another one instead
@@ -459,8 +463,10 @@ final class AgentBrowserService {
         // store no web view uses yet, WebKit drops it (measured on device).
         await controller.installAgentCookies()
         if let error = gone(tab) { return .failure(error) }
-        controller.load(offer)
-        await AgentBrowserDriver.settle(controller)
+        await controller.drivenByAgent {
+            controller.load(offer)
+            await AgentBrowserDriver.settle(controller)
+        }
         return pageResult(tab, focus: verdict)
     }
 

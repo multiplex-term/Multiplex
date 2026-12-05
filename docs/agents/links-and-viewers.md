@@ -209,7 +209,25 @@ link/path resolution, the ⌗ viewport, or the ▤ file viewer.
     exception WebKit then reports is a body that did not compile, the one
     case for the statement-body retry. A SyntaxError thrown at run time
     (`r.json()` on an HTML error page) used to retry too, and a POST went
-    out twice.
+    out twice. The compile failure of the expression body is also reported
+    to the window, as a sourceless "Script error." the console listener
+    recorded — one fake page error per `return …` eval. After that failure
+    the driver asks the helper (`dropEvalCompileError`) to drop the newest
+    sourceless error recorded since the eval began — after each body that
+    fails to compile, so source valid as neither leaves none either; a
+    page's own errors with a source are never touched. The page's own `onerror` still sees
+    it (no way to compile-check without `new Function`, which CSP blocks
+    and reports).
+  - The keyboard stays the user's: a ⌗ tab's web view is a
+    `ViewportWebView`, which refuses `becomeFirstResponder` (WebKit's
+    content view forwards it there) unless the tab is on screen and no
+    agent request is running (`ViewportController.drivenByAgent` wraps
+    every tab request and `open`'s load). Measured 2026-12-05 (iPad sim,
+    no hardware keyboard): a hidden tab's `fill` (focus + `select()` +
+    `insertText`) started a WebKit input session — the page took first
+    responder from the terminal and raised its keyboard over a LOCKED one;
+    `click`/`type`/`press` did not. The refused page still gets its DOM
+    focus and value.
   - Polls end on cancellation (`AgentBrowserDriver.pause`): a cancelled
     task's sleep returns at once, and `try?` around it turned `settle` /
     `wait` into a main-actor spin until their deadline (the bridge's

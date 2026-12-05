@@ -114,12 +114,17 @@ enum AgentBrowserScript {
           let consoleChars = 0;
           let refs = new Map();
 
-          function record(level, text) {
+          // Errors WebKit reported with no source (the sanitized
+          // "Script error."). Kept off the entries so the wire shape holds.
+          const sourceless = new WeakSet();
+
+          function record(level, text, isSourceless = false) {
             const entry = {
               level: LEVELS.has(level) ? level : "log",
               text: String(text).slice(0, 4000),
               ts: Date.now(),
             };
+            if (isSourceless) sourceless.add(entry);
             consoleBuffer.push(entry);
             consoleChars += entry.text.length;
             while (consoleBuffer.length > MAX_CONSOLE || consoleChars > MAX_CONSOLE_CHARS) {
@@ -138,7 +143,8 @@ enum AgentBrowserScript {
             if (t && t !== window && (t.src || t.href)) {
               record("error", `Failed to load ${t.tagName.toLowerCase()} ${t.src || t.href}`);
             } else {
-              record("error", (e.message || "Uncaught error") + (e.filename ? ` (${e.filename}:${e.lineno})` : ""));
+              const where = e.filename ? ` (${e.filename}:${e.lineno})` : "";
+              record("error", (e.message || "Uncaught error") + where, !e.filename);
             }
           }, true);
           window.addEventListener("unhandledrejection", (e) => {
@@ -601,6 +607,24 @@ enum AgentBrowserScript {
             return true;
           }
 
+          // The agent's `eval` tries its source as an expression first; when
+          // that body does not compile, WebKit reports the SyntaxError to the
+          // window as a sourceless "Script error." before the statement
+          // retry runs. That entry is the app's, not the page's: drop the
+          // newest sourceless error recorded since the eval began.
+          function dropEvalCompileError(since) {
+            for (let i = consoleBuffer.length - 1; i >= 0; i--) {
+              const entry = consoleBuffer[i];
+              if (entry.ts < since) break;
+              if (sourceless.has(entry)) {
+                consoleBuffer.splice(i, 1);
+                consoleChars -= entry.text.length;
+                return { dropped: true };
+              }
+            }
+            return { dropped: false };
+          }
+
           function readConsole(clear) {
             const entries = consoleBuffer.slice();
             if (clear) { consoleBuffer.length = 0; consoleChars = 0; }
@@ -617,6 +641,7 @@ enum AgentBrowserScript {
             scroll: (a) => scroll(a.ref, a.by),
             find: (a) => find(a.text, a.selector),
             console: (a) => readConsole(!!a.clear),
+            dropEvalCompileError: (a) => dropEvalCompileError(Number.isFinite(a.since) ? a.since : Date.now()),
             state: () => ({ readyState: document.readyState, title: document.title, url: location.href }),
           };
 

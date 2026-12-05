@@ -3,6 +3,34 @@ import Observation
 import UIKit
 import WebKit
 
+/// A ⌗ tab's web view. WebKit asks it before the page takes the keyboard
+/// (the content view forwards `becomeFirstResponder` here — measured: a
+/// subclass refusing it keeps the terminal's input session, and the page
+/// still gets its DOM focus and value). A page may take the keyboard only
+/// while its tab is on screen and no agent request is running: a hidden
+/// agent tab's `fill` made WebKit start an input session, which took the
+/// session from the terminal and raised the page's keyboard over a LOCKED
+/// one.
+final class ViewportWebView: WKWebView {
+    /// Agent requests in flight on this tab (`ViewportController.drivenByAgent`).
+    fileprivate(set) var agentRequests = 0
+
+    var mayTakeKeyboard: Bool {
+        guard agentRequests == 0, window != nil else { return false }
+        var view: UIView? = self
+        while let current = view {
+            if current.isHidden || current.alpha < 0.01 { return false }
+            view = current.superview
+        }
+        return true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard mayTakeKeyboard else { return false }
+        return super.becomeFirstResponder()
+    }
+}
+
 /// One viewport tab's state: the WKWebView it strongly owns (so the live page
 /// re-parents across merge/split exactly the way a terminal's SwiftTerm view
 /// does), the load/history telemetry the rail shows, and the navigation gate.
@@ -68,7 +96,7 @@ final class ViewportController: AuxiliaryPaneController {
     /// Non-nil for a tab `mpx browser` opened and drives.
     let agent: Agent?
 
-    @ObservationIgnored private(set) var webView: WKWebView!
+    @ObservationIgnored private(set) var webView: ViewportWebView!
     @ObservationIgnored private var bridge: ViewportWebBridge!
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
 
@@ -121,7 +149,7 @@ final class ViewportController: AuxiliaryPaneController {
         if let agent {
             Self.configureForAgent(configuration, agent: agent, hostID: host.id)
         }
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = ViewportWebView(frame: .zero, configuration: configuration)
         #if DEBUG
         if agent != nil { webView.isInspectable = true }
         #endif
@@ -228,6 +256,15 @@ final class ViewportController: AuxiliaryPaneController {
 
     /// Puts the forwards' admission cookies into this agent tab's store:
     /// before its first load, and again whenever the store was wiped.
+    /// Runs one agent request with the keyboard held back: nothing the agent
+    /// does to the page (focus, `fill`, a load's autofocus) may take the
+    /// input session from the user's terminal, on screen or not.
+    func drivenByAgent<T>(_ body: () async -> T) async -> T {
+        webView?.agentRequests += 1
+        defer { webView?.agentRequests -= 1 }
+        return await body()
+    }
+
     func installAgentCookies() async {
         guard let agent else { return }
         let cookies = webView.configuration.websiteDataStore.httpCookieStore
