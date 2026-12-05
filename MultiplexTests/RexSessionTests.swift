@@ -957,7 +957,7 @@ final class RexSessionTests: XCTestCase {
         } catch {
             XCTAssertEqual(
                 (error as? RexSession.Failure)?.message,
-                "no common API revision: server speaks 0 to 13, client needs 14 to 24; "
+                "no common API revision: server speaks 0 to 13, client needs 14 to 31; "
                     + "update the server")
         }
         XCTAssertFalse(old.calls.contains("session.attach"))

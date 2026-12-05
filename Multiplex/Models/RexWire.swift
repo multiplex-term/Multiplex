@@ -5,7 +5,7 @@ import Foundation
 /// view and its layout tree, the data connection's binary handshake, and
 /// the terminal stream. Pure — `RexSession` owns the sockets.
 ///
-/// Written against API revision 24 (Rex 0.1.0-preview.25, 2026-11-27). The
+/// Written against API revision 31 (Rex 1.0.1, 2026-12-05). The
 /// authority is the server's own `GET /llms.txt`, not the website docs; what
 /// is restated here is what was also exercised against a live server:
 /// - Both connections are WebSockets (`WebSocketCodec`): `/api/control` with
@@ -30,12 +30,12 @@ enum RexWire {
     static let dataPath = "/api/data"
     static let terminalSubprotocol = "rex.data.terminal.v1"
     /// The newest API revision this client speaks — the one its shapes
-    /// were last read against (`GET /llms.txt` of a preview.25 server).
-    static let apiRevision = 24
+    /// were last read against (`GET /llms.txt` of a Rex 1.0.1 server).
+    static let apiRevision = 31
     /// The oldest revision this client can use. The server settles on the
     /// newest revision both sides speak and translates to it, so an older
     /// server is spoken to at ITS revision: everything a tab sends and
-    /// reads was compared at 14, 19 and 24 and has one shape in all three
+    /// reads was compared at 14, 19, 24 and 31 and has one shape in all four
     /// (`backends-and-probe.md`). A server from before 14 closes the
     /// connection with status 1008 and a reason that says to update it,
     /// which is what the tab's ended line then reads.

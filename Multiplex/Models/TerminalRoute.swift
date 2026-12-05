@@ -335,12 +335,14 @@ enum RemoteCommandEnvironment {
         "PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin\"; export PATH; "
     static let herdrPathPrefix =
         pathPrefix + "PATH=\"$PATH:$HOME/.cargo/bin\"; export PATH; "
-    /// Rex installs `rex` at `/usr/bin` (Linux/FreeBSD packages) or
-    /// `~/.local/bin` (its unprivileged install, already on `pathPrefix`).
+    /// Rex installs `rex` at `/usr/bin` (Linux packages) or `/usr/local/bin`
+    /// (FreeBSD, and the install script's `--tarball`); the previews'
+    /// unprivileged install went to `~/.local/bin`. The last two are
+    /// already on `pathPrefix`.
     /// On macOS the CLI is put on PATH only for terminals Rex itself opens —
     /// an SSH exec never sees it — so its homes are named outright, read off
     /// a live install (Rex Beta 0.1.0-preview.19, 2026-11-16; the app has
-    /// been `Rex.app` since preview.23):
+    /// been `Rex.app` since preview.23, and Rex 1.0.1 keeps both homes):
     /// - the server copy the app installs and runs, under Application
     ///   Support in `Versions/Current` — independent of where the app
     ///   bundle sits or what it is called, so it leads;

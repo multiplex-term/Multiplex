@@ -274,8 +274,8 @@ HerdrProbe, RexProbe, session creation/targeting, or file attach/drop.
 - **Rex is shown, attached, and minted — never a host's default**
   (`Host.SessionBackend.rex`;
   `RexProbe` for the deck and the mint, `RexSession` for a tab; written
-  against Rex 0.1.0-preview.25 / API revision 24, measured 2026-11-27
-  against a throwaway server),
+  against Rex 1.0.1 / API revision 31, measured 2026-12-05 against a
+  throwaway server),
   adapted as session→tile, window (a tab)→window, terminal block→pane.
   - **Opt-in per host, like herdr as a second backend — and nothing else
     gates it.** A host shows Rex once `secondaryBackends` lists it: the
@@ -283,22 +283,24 @@ HerdrProbe, RexProbe, session creation/targeting, or file attach/drop.
     per-device Settings ▸ Experimental switch hid it for a few days in
     2026-11; a record that listed `rex` while it was off is monitored.)
   - **The hello states a RANGE of API revisions and the server picks**
-    (`RexWire.apiRevision` 24, `minimumAPIRevision` 14; the welcome's
+    (`RexWire.apiRevision` 31, `minimumAPIRevision` 14; the welcome's
     `api_revision` is the newest both sides speak, and a server translates
-    to and from it). A preview server gains a revision every few days — 14
-    on 2026-11-16, 18 a week later, 24 by 2026-11-27 — so what matters is
-    which shapes this client READS, and those have not moved: every call
-    and event a tab makes or handles was sent at 14 and at 24 to one
-    preview.25 server, and at 19 to a preview.23 one, and the answers
-    differ only in ids (`session.attach`'s view and its layout tree,
-    `own_block`, `data.connect`, the stream's handshake and its `resize`,
-    `modes`, `format`, `blob_read`, `process`, `new_split`, `resize_pane`,
-    `block.close`, `new_window`, `disown_block`, and the three events).
-    The probe and mint scripts, `ls -q`, `kill`, exit status 4 and
-    `__internal dial-stdio` were run unchanged with the preview.25 CLI,
-    which also probes a preview.23 server. Fixtures from both ends are in
-    the tests (`rex-probe-preview19` / `-preview25`, and the two stream
-    recordings).
+    to and from it). The previews gained a revision every few days — 14
+    on 2026-11-16, 18 a week later, 24 by 2026-11-27, 31 at Rex 1.0.1
+    (2026-12-03) — so what matters is which shapes this client READS, and
+    those have not moved: every call and event a tab makes or handles was
+    sent at 14, at 24 and at 31 to one Rex 1.0.1 server (and before that
+    at 14 and 24 to a preview.25 one, and at 19 to a preview.23 one), and
+    the answers differ only in ids (`session.attach`'s view and its layout
+    tree, `own_block`, `data.connect`, the stream's handshake and its
+    `resize`, `modes`, `format`, `blob_read`, `process`, `write`,
+    `new_split`, `resize_pane`, `block.close`, `new_window`,
+    `disown_block`, and the three events). The probe and mint scripts,
+    `ls -q`, `kill`, exit status 4 and `__internal dial-stdio` were run
+    unchanged with the 1.0.1 CLI against a 1.0.1 server (the preview.25
+    CLI also probed a preview.23 server). Fixtures from all three are in
+    the tests (`rex-probe-preview19` / `-preview25` / `-1.0`, and the
+    three stream recordings).
     - **To move the range up**: fetch the new server's `/llms.txt`, diff it
       against the last one read, and send the tab's calls at the old and
       the new revision to one server (a script that prints each answer with
@@ -307,9 +309,9 @@ HerdrProbe, RexProbe, session creation/targeting, or file attach/drop.
       differs below it.
     - A server with no revision in common closes with status 1008 and a
       reason that names the side to update (`no common API revision:
-      server speaks 0 to 13, client needs 14 to 24; update the server`,
-      measured by asking for 25–30); it becomes the tab's ended line as it
-      is. A welcome that names a revision below the minimum — a server
+      server speaks 0 to 13, client needs 14 to 31; update the server`;
+      measured on 1.0.1 by asking for 32–40, which named `0 to 31` and
+      `32 to 40`); it becomes the tab's ended line as it is. A welcome that names a revision below the minimum — a server
       from before revisions were negotiated names none, which reads as 0 —
       fails the attach here with "older than Multiplex can talk to". NOT
       measured: a real server older than preview.23; none is installed any
@@ -348,6 +350,31 @@ HerdrProbe, RexProbe, session creation/targeting, or file attach/drop.
         `com.superlogical.terminal.program_resume_records` are not used.
         Only `com.superlogical.terminal` blocks are drawn or listed, so a
         block of another creator in a view is cut out as before.
+    - **What revisions 25–31 added (Rex 1.0), and what this client does
+      with it** — nothing a tab or the probe sends or reads changed
+      (`/llms.txt` of 1.0.1 diffed against preview.23's; the data
+      protocol's text is the same word for word):
+      - **Pairing**: `server.pairing.open` / `confirm` / `reject` /
+        `remove` / `close`, a `pairing` member in `server.status`, and a
+        principal of kind `paired_device` over transport `pairing`. A
+        paired device reaches the server through Rex's own relay with no
+        SSH at all — the first road to a Rex server that is not this
+        app's SSH connection. Not used: every pairing method is refused
+        off the server's local socket (status 403), and what the DEVICE
+        side speaks is not in the server's spec. A Multiplex tab is still
+        listed as `peer` over `unix`, because `dial-stdio` is the one
+        connecting.
+      - `idempotency_key` on the calls that create (`session.create`,
+        `new_window`, `new_split`, `new_layer`): a repeat with the same
+        key creates nothing and returns the first answer. Not sent — no
+        create here is ever retried (a mint that times out is reported,
+        and a split is asked once).
+      - A tunnel can be a Unix socket and can be the session's SSH agent
+        (`rex forward`); Windows spellings of a path in `list_dir` and
+        `download_begin`. Neither is called.
+      - CLI: `rex hosts` and `-S HOST` reach a server on another machine
+        by label. The app still runs `rex` on the SSH host itself, with
+        no `-S`.
   - **Rex has no terminal client, so Multiplex is one.** No `rex attach`
     exists and `rex block stream` answers `not implemented`: Rex sessions
     are drawn by a native app over the server's WebSocket API
@@ -475,6 +502,14 @@ HerdrProbe, RexProbe, session creation/targeting, or file attach/drop.
     leads because it does not depend on the bundle's name or location) and
     the helper inside the app bundle; Linux/FreeBSD packages land in
     `/usr/bin` and the unprivileged install in `~/.local/bin`.
+    - Rex 1.0.1 keeps both homes: the app bundle's helper, and a
+      build-numbered directory under `Versions/` (`2275/` for 1.0.1) —
+      seen 2026-12-05 beside a `Current/` still holding the preview.23
+      the running server was started from, so whether 1.0 moves `Current`
+      at the next server start is still unseen. If it does not, the
+      bundle's helper is what an SSH exec finds. Linux packages install
+      `/usr/bin/rex`; FreeBSD and the install script's `--tarball` use
+      `/usr/local/bin`, which `pathPrefix` already names.
     - ⚠ The CLI found there and the server it reaches can be two releases.
       Seen 2026-11-27: the app had updated to preview.25 (its helper, and a
       new `Versions/2147/` named for the build) while `Versions/Current/`
@@ -853,6 +888,8 @@ HerdrProbe, RexProbe, session creation/targeting, or file attach/drop.
       cannot stand in (the terminal creator lists no events, and the output
       is a second WebSocket the script cannot open). mosh itself syncs a
       screen, not bytes, so `RexSession`'s two WebSockets cannot ride it.
+      Still so on Rex 1.0.1 (2026-12-05): `command "rex block stream" is
+      not implemented`, and no `rex attach`.
       Revisit when `rex block stream <block>` stops answering `not
       implemented` — and check first whether it is a terminal client at
       all or a one-way dump of the data stream (the `DATA_REF` argument

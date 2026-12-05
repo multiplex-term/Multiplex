@@ -8,8 +8,8 @@ private final class RexFixtureAnchor {}
 /// Rex on the deck: the probe, the record rules, and the tile. (Attaching a
 /// Rex terminal is `RexWireTests`.) The probe fixture is the verbatim output of
 /// the shipped probe command against a throwaway Rex 0.1.0-preview.19 server
-/// (API revision 14, captured 2026-11-16; a second capture off preview.25
-/// has its own test) holding three sessions:
+/// (API revision 14, captured 2026-11-16; captures off preview.25 and Rex
+/// 1.0.1 have their own tests) holding three sessions:
 /// - `work` — window `editor` (a titled block beside an untitled split) and
 ///   an unnamed window whose block reports `blocked` / `permission` for
 ///   `claude-code`; the session fronts `editor`.
@@ -151,6 +151,36 @@ final class RexProbeTests: XCTestCase {
             [RexProbe.ProgramStatus(state: .blocked, kind: .permission)])
         XCTAssertEqual(probe.tails["work"], ["editing README"])
         let tail = try XCTUnwrap(probe.tails["drifting-bluff"])
+        XCTAssertTrue(tail.allSatisfy { $0.hasPrefix("行 ") })
+        XCTAssertEqual(tail.last, "行 400 日本語の出力")
+        XCTAssertEqual(tail.count, 30)
+    }
+
+    /// The same probe command against Rex 1.0.1 (API revision 31, captured
+    /// 2026-12-05), over the sessions the preview.25 capture held. Nothing
+    /// the probe reads moved between the last preview and 1.0.
+    func testARex1ServersProbeReadsTheSameWay() throws {
+        let probe = RexProbe.parseProbe(try fixture("rex-probe-1.0"))
+        let sessions = try sessions(probe)
+        XCTAssertEqual(sessions.map(\.name), ["work", "cosmic-steppe"])
+        XCTAssertEqual(
+            sessions[0].tmuxID, "session:01a243af-f2fd-77e3-9b95-c4e762bd6e61")
+
+        let work = sessions[0]
+        // An unnamed window is still labelled `Window <id tail>`
+        // (`Window d71808c1`), so it still gives way to its block's label.
+        XCTAssertEqual(work.windows.map(\.name), ["editor", "shell"])
+        XCTAssertEqual(work.windows.map(\.isActive), [true, false])
+        XCTAssertEqual(work.windows.map(\.paneCount), [2, 1])
+        XCTAssertEqual(work.windows[0].paneTitle, "vim README.md")
+        XCTAssertEqual(work.windows[0].panes?.map(\.command), ["sleep", "sleep"])
+        XCTAssertEqual(work.windows[1].activeAgent, .claudeCode)
+
+        XCTAssertEqual(
+            probe.signals["work"]?.reported,
+            [RexProbe.ProgramStatus(state: .blocked, kind: .permission)])
+        XCTAssertEqual(probe.tails["work"], ["editing README"])
+        let tail = try XCTUnwrap(probe.tails["cosmic-steppe"])
         XCTAssertTrue(tail.allSatisfy { $0.hasPrefix("行 ") })
         XCTAssertEqual(tail.last, "行 400 日本語の出力")
         XCTAssertEqual(tail.count, 30)
