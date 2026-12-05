@@ -393,6 +393,7 @@ final class TerminalSnapshot {
     private var previousAnsiColors: [Color] = []
     private var previousBidiHostPolicy: BidiHostPolicy?
     private var previousBidiFont: ObjectIdentifier?
+    private var previousFontCascadeSignature: UInt64 = 0
 
     /// What the stored search match rows were computed from.
     private struct SearchMatchKey: Equatable {
@@ -545,7 +546,8 @@ final class TerminalSnapshot {
         appearanceChanged = styleChanged
         let bidiFont = ObjectIdentifier(viewState.fonts.normal)
         let bidiInputsChanged = previousBidiHostPolicy != viewState.bidiHostPolicy ||
-            previousBidiFont != bidiFont
+            previousBidiFont != bidiFont ||
+            previousFontCascadeSignature != viewState.fonts.cascadeSignature
 
         firstRow = buffer.yDisp
         yDisp = buffer.yDisp
@@ -734,6 +736,7 @@ final class TerminalSnapshot {
         previousAnsiColors = terminal.ansiColors
         previousBidiHostPolicy = viewState.bidiHostPolicy
         previousBidiFont = bidiFont
+        previousFontCascadeSignature = viewState.fonts.cascadeSignature
         return .refreshed
     }
 }
@@ -817,7 +820,8 @@ extension TerminalSnapshot {
         appearanceChanged = styleChanged
         let bidiFont = ObjectIdentifier(viewState.fonts.normal)
         let bidiInputsChanged = previousBidiHostPolicy != viewState.bidiHostPolicy ||
-            previousBidiFont != bidiFont || maximumBidiParagraphRows != maximumParagraphRows
+            previousBidiFont != bidiFont ||
+            previousFontCascadeSignature != viewState.fonts.cascadeSignature || maximumBidiParagraphRows != maximumParagraphRows
 
         firstRow = frame.topLine
         yDisp = frame.topLine
@@ -973,6 +977,7 @@ extension TerminalSnapshot {
         previousAnsiColors = frame.palette
         previousBidiHostPolicy = viewState.bidiHostPolicy
         previousBidiFont = bidiFont
+        previousFontCascadeSignature = viewState.fonts.cascadeSignature
         return .refreshed
     }
 }

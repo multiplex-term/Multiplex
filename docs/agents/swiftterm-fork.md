@@ -11,17 +11,23 @@ input encoding, or terminal rendering.
   - `swift-nio-ssh` — Citadel 0.12.0's resolved fork (`Joannis` 0.3.5),
     patched to declare the `NIO` product it imports (Xcode 27 rejects the
     undeclared import); also freezes the SSH transport supply chain.
-  - `SwiftTerm` — 1.99.4 (rev `b306696`, the SwiftTerm 2.0 API preview;
-    bumped from 1.99.0 / `2dad6a1` on 2026-11-28, and from 1.18.0 on
-    2026-10-11, each time by reconstructing the patch set as a commit on the
-    old rev and 3-way merging it onto the new tag — do the same next time.
+  - `SwiftTerm` — 1.99.5 (rev `ec2cb00`, the SwiftTerm 2.0 API preview;
+    bumped from 1.99.4 / `b306696` on 2026-12-05, from 1.99.0 / `2dad6a1`
+    on 2026-11-28, and from 1.18.0 on 2026-10-11, each time by
+    reconstructing the patch set as a commit on the old rev and 3-way
+    merging it onto the new tag — do the same next time.
     A bump inside 1.99 merges mostly by itself (seven files conflicted at
-    1.99.4, all small except the link lookup below); the jump across 1.99.0
+    1.99.4, all small except the link lookup below; four at 1.99.5, plus
+    one Mac-only compile fix where upstream's new pointer code met the
+    fork's `rowTexts` link tuple); the jump across 1.99.0
     needed a hand port, because 1.99 rewrote the view layer and
     AppleTerminalView / iOSTerminalView were rebuilt from upstream's files
     with each group re-applied. After a bump, run the vendored suite too
     (`swift test` in `Vendor/SwiftTerm`, macOS) — it is the only build of
-    the Mac view and the only run of upstream's own tests. Patched in the behavior
+    the Mac view and the only run of upstream's own tests (at 1.99.5 one
+    test fails there with or without the fork:
+    `controlSlashKeepsItsCodepointWithKittyKeyboardProtocol`, on pristine
+    upstream too). Patched in the behavior
     groups below plus a remote-input hardening set (all marked
     `Multiplex patch`). Upstream 1.18.0 added `implicitLinkCouldBeVisible`,
     an early-out that skips implicit link detection when the highlight mode
@@ -63,14 +69,40 @@ input encoding, or terminal rendering.
       `FrameColor` resolves against the view's traits), and the 90 Hz
       redraw coalescing (the display link ticks at the display's native
       rate). Kept: Kitty's per-image ceiling (64 MiB vs upstream 400 MiB —
-      it bounds the PNG decode's RGBA allocation; the vendored
-      `KittyPNGHeaderBoundsTests` is resized to match), the title-stack
-      depth cap, and the bounded OSC 1337 inline-image decode.
+      it bounds the PNG decode's RGBA allocation). Since 1.99.5 the
+      ceiling is an option, so the patch is the DEFAULT of
+      `KittyGraphicsConfiguration.maximumImageBytes` in
+      `TerminalOptions.swift`, not a constant in `KittyGraphics.swift`;
+      the vendored `KittyPNGHeaderBoundsTests` and one expectation in
+      `ImageAndKittySecurityTests` are resized to match.
     - **Retired at 1.99.4**: the #739 Metal viewport backport (upstream
       1.99.1 carries it) and the full-reset alternate-screen clear
       (upstream's RIS now clears the alternate buffer and its kitty images
       itself; `TerminalFullResetTests` still pins the behavior the Rex tab
       relies on).
+    - **Retired at 1.99.5** (upstream's bound-check pass, #880): the
+      title-stack depth cap (upstream caps both stacks at 64 and drops the
+      oldest; the fork's was 10 — `HostileInputTests` now reads
+      `Terminal.maximumTitleStackDepth`) and the bounded OSC 1337
+      inline-image decode (`boundedImage` is gone; upstream's
+      `decodeInlineImage` checks type, dimensions and a 64 MiB decoded
+      budget from `options.inlineImages` before it allocates).
+    - **Deliberate divergence added at 1.99.5**: *upstream's held-delete
+      placeholder is never seeded.* Upstream #861 answers the same starved
+      key repeat the fork's input filler does, by filling the empty input
+      buffer with one SPACE per character left of the cursor on the cursor
+      row. The fork keeps its filler (sixteen `x`, restocked after each
+      delete) and calls `seedTextInputPlaceholder` nowhere, because two
+      seeders would fight over one document and the filler's notes record
+      a space as the character the repeat died on and the one the
+      auto-period path keys on. The rest of #861 is merged and inert:
+      `textInputStorageIsPlaceholder` is never true, so the `drop…` calls
+      and `replace`'s placeholder branch do nothing; the counted-backspace
+      senders only count. `IOSDeleteRepeatTests` is disabled, not deleted
+      (iOS-only, so the macOS run never compiled it anyway). New fact that
+      would reopen this: a device test showing upstream's placeholder
+      repeats where the filler does not — at a row start it seeds nothing,
+      the filler does. Then retire the filler rather than run both.
     - **Manifest**: upstream's `swift-png` dependency (and its transitive
       `rarestype/h`) is dropped — it is linked only for non-Apple platforms,
       but SwiftPM resolves every declared dependency, so the app fetched two

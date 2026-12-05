@@ -502,11 +502,21 @@ struct RowCacheInputs {
     /// The selected columns, from the row's buffer position.
     var selection: Range<Int>?
     /// The hovered link's columns, in the hover highlight modes.
-    var link: Range<Int>?
+    var link: [Range<Int>]
     /// The columns of the search matches, for "highlight all matches".
     var searchMatches: [Range<Int>]
     var images: [SnapshotImage]
     var hasBidiLayout: Bool
+
+    private static func linkRanges(forRow absoluteRow: Int,
+                                   in ranges: [Terminal.LinkMatch.RowRange]?) -> [Range<Int>] {
+        guard let ranges else { return [] }
+        var result: [Range<Int>] = []
+        for item in ranges where item.row == absoluteRow {
+            result.append(item.range)
+        }
+        return result
+    }
 
     init(row: TerminalSnapshot.Row, absoluteRow: Int, context: SnapshotRenderContext) {
         selection = context.selection.columns(forRow: absoluteRow)
@@ -515,13 +525,13 @@ struct RowCacheInputs {
         case .always, .alwaysWithModifier:
             // Decided by the cells' own link payloads and the modifier, which
             // is part of the signature.
-            link = nil
+            link = []
         case .hover:
-            link = context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
+            link = Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
         case .hoverWithModifier:
             link = context.commandActive
-                ? context.linkHighlightRange?.first(where: { $0.row == absoluteRow })?.range
-                : nil
+                ? Self.linkRanges(forRow: absoluteRow, in: context.linkHighlightRange)
+                : []
         }
         images = row.images
         hasBidiLayout = row.bidiLayout != nil
@@ -659,6 +669,7 @@ struct CacheSignature: Hashable {
     let cols: Int
     let fontName: String
     let fontSize: Double
+    let fontCascadeSignature: UInt64
     let isAltBuffer: Bool
     let kittyStamp: KittyCacheStamp
     let bidiHostPolicy: BidiHostPolicy
@@ -1769,6 +1780,7 @@ final class MetalTerminalRenderer {
                                        cols: snapshot.cols,
                                        fontName: context.fonts.normal.fontName,
                                        fontSize: Double(context.fonts.normal.pointSize),
+                                       fontCascadeSignature: context.fonts.cascadeSignature,
                                        isAltBuffer: snapshot.isAltBuffer,
                                        kittyStamp: kittyStamp,
                                        bidiHostPolicy: context.bidiHostPolicy,
@@ -1793,6 +1805,9 @@ final class MetalTerminalRenderer {
                 rasterFontRegistry.removeAll()
                 colorCapableRasterFonts.removeAll(keepingCapacity: true)
                 scaledFontCache.removeAll()
+            }
+            if signature.fontCascadeSignature != cacheSignature?.fontCascadeSignature {
+                shaperCache.removeAll()
             }
             if signature.fontSmoothing != cacheSignature?.fontSmoothing {
                 glyphBitmapResultCache.removeAll()
@@ -2771,20 +2786,25 @@ final class MetalTerminalRenderer {
                 maxY: Float(lineOriginPx.y + cellHeightPx))
             for placement in snapshot.kitty.renderSnapshot.placements where !placement.isVirtual {
                 let geometry = placement.geometry
+                let rowEndAdd = geometry.row.addingReportingOverflow(geometry.rows)
+                let rowEnd = rowEndAdd.overflow ? Int.max : rowEndAdd.partialValue
                 guard screenRow >= geometry.row,
-                      screenRow < geometry.row + geometry.rows,
+                      screenRow < rowEnd,
                       let image = snapshot.kitty.renderSnapshot.imagesById[placement.imageId],
                       let texture = kittyTexture(
                         imageId: placement.imageId,
                         renderSnapshot: snapshot.kitty.renderSnapshot) else { continue }
                 let offsetX = CGFloat(placement.pixelOffsetX) / context.imageScale
                 let offsetY = CGFloat(placement.pixelOffsetY) / context.imageScale
-                let rowsBelow = geometry.row + geometry.rows - 1 - screenRow
+                let rowsBelow = rowEnd - 1 - screenRow
                 let rect = CGRect(
                     x: CGFloat(geometry.column) * cellWidth + offsetX,
                     y: lineOrigin.y - CGFloat(rowsBelow) * cellHeight + offsetY,
                     width: max(0, CGFloat(geometry.columns) * cellWidth - offsetX),
                     height: max(0, CGFloat(geometry.rows) * cellHeight - offsetY))
+                guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                      rect.width.isFinite, rect.height.isFinite,
+                      rect.width > 0, rect.height > 0 else { continue }
                 let source = placement.visibleSource
                 let sourceBottom = image.height - source.y - source.height
                 let uvRect = CGRect(
@@ -2964,7 +2984,8 @@ final class MetalTerminalRenderer {
                 let fallbackTag: UInt64 = attributes[SwiftTermGlyphPolicyKey] != nil
                     ? UInt64(bitPattern: Int64(ObjectIdentifier(runFont).hashValue)) : 0
                 guard let shaped = shaperCache.shape(text: text, font: runFont as CTFont,
-                                                     fallbackTag: fallbackTag) else {
+                                                     fallbackTag: fallbackTag,
+                                                     cascadeSignature: context.fonts.cascadeSignature) else {
                     return
                 }
                 shapedRuns.append(ShapedRun(attributes: attributes,
@@ -3706,7 +3727,7 @@ final class MetalTerminalRenderer {
         }
     }
 
-    private struct ShaperKey: Hashable {
+    struct ShaperKey: Hashable {
         let fontName: String
         let fontSize: CGFloat
         let text: String
@@ -3714,16 +3735,19 @@ final class MetalTerminalRenderer {
         /// size but are different fonts (for example after the host reloads
         /// its font and bumps the provider generation). 0 for ordinary runs.
         let fallbackTag: UInt64
+        /// Distinguishes fonts with the same PostScript name and size that
+        /// carry different cascade lists (`fallbackFonts` or caller cascades).
+        let cascadeSignature: UInt64
     }
 
-    private struct ShaperGlyphRun {
+    struct ShaperGlyphRun {
         let font: CTFont
         let glyphs: [CGGlyph]
         let positions: [CGPoint]
         let stringIndices: [CFIndex]
     }
 
-    private struct ShaperRun {
+    struct ShaperRun {
         let glyphRuns: [ShaperGlyphRun]
         let glyphCount: Int
     }
@@ -3741,7 +3765,7 @@ final class MetalTerminalRenderer {
         let runs: [ShapedRun]
     }
 
-    private final class ShaperCache {
+    final class ShaperCache {
         private let maxEntries: Int
         private var cache: [ShaperKey: ShaperRun] = [:]
         private var order: [ShaperKey] = []
@@ -3750,14 +3774,20 @@ final class MetalTerminalRenderer {
             self.maxEntries = maxEntries
         }
 
-        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0) -> ShaperRun? {
+        func removeAll() {
+            cache.removeAll(keepingCapacity: true)
+            order.removeAll(keepingCapacity: true)
+        }
+
+        func shape(text: String, font: CTFont, fallbackTag: UInt64 = 0, cascadeSignature: UInt64 = 0) -> ShaperRun? {
             guard !text.isEmpty else {
                 return nil
             }
             let key = ShaperKey(fontName: CTFontCopyPostScriptName(font) as String,
                                 fontSize: CTFontGetSize(font),
                                 text: text,
-                                fallbackTag: fallbackTag)
+                                fallbackTag: fallbackTag,
+                                cascadeSignature: cascadeSignature)
             if let cached = cache[key] {
                 return cached
             }
