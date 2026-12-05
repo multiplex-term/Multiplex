@@ -118,7 +118,20 @@ Free surface added 2026-11-16 (unreleased; ships with the next binary):
 | New sessions | The New Session sheet's "Runs on" bar, a Rex tab's `+ TAB`, and the widget / Shortcut / `multiplex://…&backend=rex` agent launch create a Rex session — one shell terminal, in the chosen working directory (a `+ TAB` sibling starts where the tab's session is), with the setup script and launch line typed as on tmux. Only while a Rex server is running on the host: otherwise the app says so and creates nothing. No launch lands INSIDE an existing Rex session (a named Rex target gets a fresh session instead) |
 | Requirements | Rex with a running server on the SSH host (written against Rex 1.0.1, API revision 31, and speaking any revision from 14 up, which covers the late previews — the attach relies on a Rex CLI command Rex does not document). The app never starts a Rex server |
 | Honest limits | Rex cannot be a host's default backend, and nothing is created while no Rex server is running. The last client to type decides the terminals' sizes, so a Rex window showing the same panes resizes with the tab; until someone types in the tab, it shows a pane another client holds at that client's size. In a window of more than nine panes, nine open and each further one says why it could not (one SSH connection carries ten channels). A Rex tab has no prefix-key list, Copy Mode or HISTORY; mosh hosts attach Rex tabs over SSH. Very large scrollback (over about 3 MB rendered) attaches with a plain-text tail instead of the full history |
-| Tier / privacy | Free, like the other backends; attention alerts stay Pro. No new permission or collection: the probe and the attach travel over the user's SSH connection. This does not change the Pro allocation, StoreKit catalog, paywall, IAP screenshot, or public screenshot set. The store listing copy does not mention Rex yet |
+| Tier / privacy | Free, like the other backends; attention alerts stay Pro. No new permission or collection: the probe and the attach travel over the user's SSH connection. This does not change the Pro allocation, StoreKit catalog, paywall, IAP screenshot, or public screenshot set. The store descriptions, promotional text, keywords, and TestFlight description name Rex in all three locales (added 2026-12-05, for the release after 1.5.2) |
+
+## Agent browser
+
+Free experimental surface (unreleased; ships with the next binary):
+
+| Item | Facts |
+| --- | --- |
+| What it is | An opt-in, experimental mode that lets coding agents running on a host (Claude Code, Codex, and others) open and drive web pages in Multiplex beside the user's terminal (`open`, `snapshot` with `[ref=eN]` element handles, `click`, typing, `screenshot`, `eval`, etc.) — e.g. to inspect a dev server running on that host from the device in hand. Agent pages open as `⌗ AGENT` tabs docked beside the agent's terminal tab (the existing inline `⌗` viewport, driven by the host) |
+| Selection | Per host in **Host Settings ▸ Agent browser**, labelled experimental, off by default, and synced with the host record. Switching it off (or disabling/deleting the host) cancels in-flight requests and closes that host's agent tabs. **INSTALL SKILL** in that section (shown while the switch is on) runs `mpx skill install --json` on the host to write the `multiplex` skill embedded in `mpx` into `~/.agents/skills` (Codex and shared agents) and `~/.claude/skills` (Claude Code); running `mpx skill install` by hand does the same |
+| How it works | With the setting on, the app opens a dedicated SSH connection running `mpx bridge` in a PTY-less login shell (no TCP port, no sshd forwarding); the bridge serves `~/.mpx/run/browser-<name>-<install id>.sock` (dir `0700`, peer-uid checked) to `mpx browser` over JSON lines. Each agent tab uses the host's own isolated `WKWebsiteDataStore` (separate cookies and site data from user viewport tabs), and helpers run in the isolated `multiplex-agent` `WKContentWorld` while the page gets no JS bridge. Traffic loads **through the host** over SSH (`AgentBrowserProxy`, a loopback CONNECT proxy over direct-tcpip; host loopback ports are forwarded on device loopback gated by a per-proxy HttpOnly `__mpx_forward` cookie, and unforwarded loopback addresses plus WebRTC are blocked), so pages see the host's network (`localhost` is the host's) and never the device's local network. An agent drives only tabs it opened, docks beside its `$TMUX` session tab (or the host's active on-screen tab), and never steals focus while typing (`--focus`/`show` is refused within 5 s of user typing and past once per 30 s per host) |
+| Requirements | `mpx` 0.2 or later on the SSH host (companion CLI, not shipped in the app). Works while Multiplex is open and has a terminal window open for that host (no open terminal returns `no_window`) |
+| Honest limits | Experimental; works only while the app is open (iPad suspends a few seconds after backgrounding, causing bridge timeouts until resumed, and stale requests past their TTL are skipped on return). Capped at 6 agent tabs, 8 in-flight requests, and 16 loopback forwards per host, and one screenshot at a time. Input uses synthetic DOM events (`isTrusted` false), with no network interception. Ports only accessed via `fetch` or WebSocket need `mpx browser forward`; cross-port credential-less fetches and `https://localhost` require an explicit `--open` forward (dropping the cookie check while the tab lives); `*.localhost` is not admitted. Several devices on one host each run their own bridge (`--device` / `MPX_BROWSER_DEVICE` selects one; newest wins by default) |
+| Tier / privacy | Free on Apple Vision Pro, iPad, and iPhone. No new runtime permission or data collection: bridge traffic and proxied page loads travel directly over the user's SSH connection to their own host, screenshots stay on the host (`~/.mpx/shots`), and each host's agent browsing data stays isolated in its own on-device `WKWebsiteDataStore`. This does not change the Pro allocation, StoreKit catalog, paywall, IAP screenshot, or public screenshot set. The store descriptions and TestFlight description present it as experimental, with the `mpx` 0.2 requirement, in all three locales (added 2026-12-05) |
 
 ## Widgets, Shortcuts, and the URL scheme
 
@@ -216,12 +229,19 @@ Current product split:
   and primary-button touch/pointer input for mouse-aware TUIs, all-pane agent
   detection and wall
   telemetry with foreground-aware helpers in tmux panes, herdr sessions,
-  and plain SSH shells (including direct-shell NEEDS YOU chrome; the strip
-  folds to a corner dot on a title tap), a per-host
+  Rex panes, and plain SSH shells (including direct-shell NEEDS YOU chrome;
+  the strip folds to a corner dot on a title tap), a per-host
   TMUX / HERDR backend choice (herdr 0.7.5+; one tile per session, workspaces
   on its spine, lifecycle-backed RUNNING / NEEDS YOU, attach/create/restart/
   close; a herdr-specific HRDR shortcut panel and the same FILE attach ride
-  along, while the Claude HISTORY panel stays tmux-only), a
+  along, while the Claude HISTORY panel stays tmux-only), opt-in Rex sessions
+  per host (Rex 1.0+ with a running Rex server; enabled via the rail's + REX
+  chip or Host Settings ▸ Backends, never default; one tinted tile per session
+  with its windows on the spine, native split-pane rendering and drag-to-resize
+  on attach, a REX key for split/zoom/close/new tab/switch terminal, screen and
+  scrollback restore, auto-reattach after suspension, New Session and + TAB
+  creation while a server runs, and widget/Shortcut/URL attach, while tmux Copy
+  Mode, prefix shortcuts, and Claude HISTORY stay unavailable on Rex tabs), a
   System/Light/Dark appearance setting plus smoked GLASS on Vision Pro
   (SYSTEM follows the device; the whole chassis, launch screen, and keyboard
   flip together; GLASS shares the dark terminal-theme slot), New Session
@@ -269,10 +289,15 @@ Current product split:
   `localhost` to the host's own dialled address in the open, the rail's
   address is tap-to-edit (typed addresses ride the same web-only gate and
   loopback rewrite), and viewport
-  tabs never persist across launches, a
-  most-used shortcut dropdown for each backend — TMUX, or HRDR on herdr
-  tabs — on both platforms (including touch-native copy-mode selection and
-  explicit exit), an app-owned Select Text mode from a terminal long press or
+  tabs never persist across launches, an opt-in, experimental Agent browser
+  per host (Host Settings ▸ Agent browser, off by default, synced; needs
+  `mpx` 0.2+ on the host, with INSTALL SKILL running `mpx skill install`;
+  coding agents on the host open and drive docked `⌗ AGENT` viewport tabs via
+  `mpx browser` in a per-host isolated data store routed through the host over
+  SSH, never touching user tabs or stealing focus while typing), a
+  most-used shortcut dropdown for each backend — TMUX, HRDR on herdr
+  tabs, or REX on Rex tabs — on both platforms (including touch-native
+  copy-mode selection and explicit exit), an app-owned Select Text mode from a terminal long press or
   touch double-tap (a SELECT / SELECT ALL / PASTE block on any live pane; the
   selection clamps to that pane with a floating COPY / SELECT ALL / DONE
   block beside it, a pointer's secondary click raises the same block, and herdr
