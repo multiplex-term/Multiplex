@@ -1,6 +1,6 @@
 # Multiplex
 
-A spatial SSH terminal for remote **tmux** — visionOS first, with iPadOS and iPhone alongside. Its deck is a fleet-wide monitor wall: hosts probe concurrently, sessions appear as live `capture-pane` tiles, and each attach opens in its own window. [herdr](https://herdr.dev) is also available per host.
+A spatial SSH terminal for remote **tmux** — visionOS first, with iPadOS and iPhone alongside. Its deck is a fleet-wide monitor wall: hosts probe concurrently, sessions appear as live `capture-pane` tiles, and each attach opens in its own window. [herdr](https://herdr.dev) and [Rex](https://superlogical.com/rex) are also available per host.
 
 [App Store](https://apps.apple.com/us/app/multiplex-ssh-tmux-terminal/id6790074057)
 · [multiplexterm.dev](https://multiplexterm.dev) ·
@@ -10,11 +10,11 @@ A spatial SSH terminal for remote **tmux** — visionOS first, with iPadOS and i
 
 ## What it does
 
-- **Fleet-wide deck:** live tmux and herdr sessions across every host, with password, OpenSSH-key, or `mpx bind` setup and iCloud Keychain sync.
-- **Real terminal windows:** spatial scenes on visionOS, Stage Manager on iPad, and an adaptive iPhone shell. Tabs can move or merge without reconnecting.
+- **Fleet-wide deck:** live tmux, herdr, and Rex sessions across every host, with password, OpenSSH-key, or `mpx bind` setup and iCloud Keychain sync.
+- **Real terminal windows:** spatial scenes on visionOS, Stage Manager on iPad, and an adaptive iPhone shell. Tabs can move or merge without reconnecting; Rex tabs draw each window's panes natively in its split layout.
 - **Agent awareness:** detects Claude Code, Codex, Pi, Grok Build, Antigravity CLI, and Hermes; surfaces questions, permissions, and completed turns on the wall and through notifications.
 - **Purpose-built input:** keyboard-focus arbitration, key rail with hold-CTRL Key Commands (saved chords and text macros) and a drag-to-arrange key order, IME, dictation, remote scrolling, tmux Copy Mode, and text selection.
-- **More than a shell:** confirmed web links and remote paths open in a floating side panel beside the live terminal on iPad and Vision Pro (or move into a tab), alongside SFTP uploads, optional clean-room mosh, widgets, Shortcuts, deep links, and custom themes.
+- **More than a shell:** confirmed web links and remote paths open in a floating side panel beside the live terminal on iPad and Vision Pro (or move into a tab), alongside SFTP uploads, optional clean-room mosh, widgets, Shortcuts, deep links, and custom themes. An opt-in, experimental Agent browser (needs `mpx` 0.2+) lets coding agents on a host open and drive web pages in docked viewport tabs beside the terminal.
 
 Some features require Multiplex Pro; see [`docs/store-metadata.md`](docs/store-metadata.md). This repository contains the complete app.
 
@@ -88,6 +88,8 @@ Point `MULTIPLEX_SEED_HOST` at `Tools/dev-sshd/state/seed.json` to seed a DEBUG 
 ## mpx CLI
 
 [`mpx`](https://github.com/multiplex-term/mpx-cli) is the companion CLI for binding a machine. Run `mpx bind` on the remote host and it appears on the deck with the app's SSH key enrolled and the host key fingerprints pinned from the first connection — nothing typed. The offer reaches the app by QR, local-network announcement with a PIN, or `--copy` to the clipboard; the default handshake never moves a private key.
+
+Since 0.2, `mpx` also carries the experimental Agent browser: `mpx browser` lets coding agents on the host open and drive web pages beside your terminal, and `mpx skill install` installs the `multiplex` skill that teaches them the commands.
 
 Install and usage: [multiplex-term/mpx-cli](https://github.com/multiplex-term/mpx-cli).
 
