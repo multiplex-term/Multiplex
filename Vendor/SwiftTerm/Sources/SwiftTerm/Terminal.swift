@@ -157,11 +157,12 @@ public protocol TerminalDelegate: AnyObject {
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)
     
     /**
-     * This method is invoked when the client application has issued a command to report
-     * its current working directory (this is done with the OSC 7 command).   The value can be
-     * read by accessing the `hostCurrentDirectory` property.
+     * Invoked when the client application reports its working directory with OSC 7.
+     * A full terminal reset (RIS) that clears the directory also invokes this method.
+     * Read the current value from `source.hostCurrentDirectory`, which is nil after
+     * the reset.
      *
-     * The default implementaiton does nothing.
+     * The default implementation does nothing.
      */
     func hostCurrentDirectoryUpdated (source: Terminal)
     
@@ -8605,6 +8606,7 @@ open class Terminal {
         options.rows = rows
         options.cols = cols
         let savedCursorHidden = cursorHidden
+        let hadDirectory = hostCurrentDirectory != nil
         setup (isReset: true)
         clearAllKittyImages()
         cursorHidden = savedCursorHidden
@@ -8618,6 +8620,9 @@ open class Terminal {
         // contentOffset of a buffer that no longer exists and renders blank until
         // some unrelated layout pass happens to correct it.
         tdel?.bufferActivated (source: self)
+        if hadDirectory {
+            tdel?.hostCurrentDirectoryUpdated(source: self)
+        }
     }
 
     // Support for:
@@ -10099,15 +10104,21 @@ open class Terminal {
                                                        limitedBy: lineMap.text.endIndex) else {
             return nil
         }
+        // A match can start inside the target Character (for example after a
+        // Unicode Prepend scalar like U+0600), where lowerBound > lastTargetIndex
+        // while still inside lastTarget's Character.
+        let lastTargetEnd = lastTargetIndex < lineMap.text.endIndex
+            ? lineMap.text.index(after: lastTargetIndex)
+            : lineMap.text.endIndex
 
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
             guard match.range.length > 0,
-                  let textRange = Range(match.range, in: lineMap.text)
+                  let textRange = lineMap.text.scalarRange(for: match.range)
             else {
                 continue
             }
-            if textRange.lowerBound > lastTargetIndex {
+            if textRange.lowerBound >= lastTargetEnd {
                 break
             }
             if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
@@ -11148,10 +11159,13 @@ open class Terminal {
 
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool
     {
-        guard range.lowerBound > text.startIndex else {
+        // A match can start inside a Character: U+0600 joins the letter after
+        // it. Then no Character ends before the match, so step by scalar.
+        let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex else {
             return false
         }
-        return text[text.index(before: range.lowerBound)] == "$"
+        return scalars[scalars.index(before: range.lowerBound)] == "$"
     }
 
 #endif

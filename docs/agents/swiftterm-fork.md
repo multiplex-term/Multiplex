@@ -11,15 +11,18 @@ input encoding, or terminal rendering.
   - `swift-nio-ssh` — Citadel 0.12.0's resolved fork (`Joannis` 0.3.5),
     patched to declare the `NIO` product it imports (Xcode 27 rejects the
     undeclared import); also freezes the SSH transport supply chain.
-  - `SwiftTerm` — 1.99.5 (rev `ec2cb00`, the SwiftTerm 2.0 API preview;
-    bumped from 1.99.4 / `b306696` on 2026-12-05, from 1.99.0 / `2dad6a1`
-    on 2026-11-28, and from 1.18.0 on 2026-10-11, each time by
+  - `SwiftTerm` — 1.99.6 (rev `2ac12e9`, the SwiftTerm 2.0 API preview;
+    bumped from 1.99.5 / `ec2cb00` on 2026-12-10, from 1.99.4 / `b306696`
+    on 2026-12-05, from 1.99.0 / `2dad6a1` on 2026-11-28, and from 1.18.0
+    on 2026-10-11, each time by
     reconstructing the patch set as a commit on the old rev and 3-way
     merging it onto the new tag — do the same next time.
     A bump inside 1.99 merges mostly by itself (seven files conflicted at
     1.99.4, all small except the link lookup below; four at 1.99.5, plus
     one Mac-only compile fix where upstream's new pointer code met the
-    fork's `rowTexts` link tuple); the jump across 1.99.0
+    fork's `rowTexts` link tuple; one at 1.99.6, `iOSTerminalView.swift`,
+    where upstream's Metal surface factory met the fork's Metal patches);
+    the jump across 1.99.0
     needed a hand port, because 1.99 rewrote the view layer and
     AppleTerminalView / iOSTerminalView were rebuilt from upstream's files
     with each group re-applied. After a bump, run the vendored suite too
@@ -27,7 +30,11 @@ input encoding, or terminal rendering.
     the Mac view and the only run of upstream's own tests (at 1.99.5 one
     test fails there with or without the fork:
     `controlSlashKeepsItsCodepointWithKittyKeyboardProtocol`, on pristine
-    upstream too). Patched in the behavior
+    upstream too; at 1.99.6 that one passes and
+    `testSynchronizedOutputTimeoutFiresWhileMainThreadIsBlocked` fails
+    in some runs when the machine is busy — it waits 5 s for the main
+    thread, passes alone, and fails the same way on pristine upstream).
+    Patched in the behavior
     groups below plus a remote-input hardening set (all marked
     `Multiplex patch`). Upstream 1.18.0 added `implicitLinkCouldBeVisible`,
     an early-out that skips implicit link detection when the highlight mode
@@ -103,6 +110,34 @@ input encoding, or terminal rendering.
       would reopen this: a device test showing upstream's placeholder
       repeats where the filler does not — at a row start it seeds nothing,
       the filler does. Then retire the filler rather than run both.
+    - **Changed at 1.99.6: Metal draws into a layer the view owns.**
+      Upstream #879 brought the macOS render loop to iOS: with Metal on,
+      the default surface is now `TerminalMetalLayerView` (a `CAMetalLayer`
+      drawn from a render thread), not the `MTKView`
+      (`usesMetalLayerSurface`, default true; `SWIFTTERM_METAL_LAYER=0`
+      or the property picks the `MTKView` again). The app takes the
+      default. Both Metal patches below are applied to BOTH surfaces in
+      `makeMetalView`: always non-opaque, and the drawable sized at
+      `metalLayoutScaleFactor()` — upstream hands the layer surface
+      `backingScaleFactor()`, which is 1.0 on visionOS and would put a 2x
+      grid in a 1x drawable. `layoutSubviews` re-applies the scale when
+      the traits settle (loop suspended, GPU idle, then upstream's
+      in-transaction resize frame). The fork's obscured-tab input needs
+      nothing new: it feeds the frame driver's visibility, which is what
+      pauses the loop. Upstream also stops every tick and `MTKView` draw
+      while the app is in the background (iOS kills an app that submits
+      GPU work there). Sim-run on iPad at 1.99.6 (layer surface, DARK
+      ground: the grid fills the view at the right scale); GLASS, visionOS
+      and a device with display zoom are not re-run. The CG path is
+      untouched apart from hit-testing, which now clamps non-finite and
+      extreme coordinates (`terminalCellIndex`).
+    - **Also new at 1.99.6**, nothing for the app to do: a full reset
+      that clears an OSC 7 directory now calls
+      `hostCurrentDirectoryUpdate` with nil (the app's is empty); link
+      lookup and whole-word search no longer trap on a match that starts
+      inside a Character (U+0600 before a letter); the Mac-only
+      `resolveLocalLink` hook. Upstream now keeps `UPDATES.md` for
+      changes that affect adopters — read its new entries on a bump.
     - **Manifest**: upstream's `swift-png` dependency (and its transitive
       `rarestype/h`) is dropped — it is linked only for non-Apple platforms,
       but SwiftPM resolves every declared dependency, so the app fetched two
@@ -304,9 +339,10 @@ input encoding, or terminal rendering.
       `FrameColor` resolves it against the view's traits. Sim-verified
       matching CG pixel-for-pixel in DARK/LIGHT/GLASS at 1.18; not re-run
       at 1.99, and selection, marked text, and kitty images under Metal are
-      still unverified. **iOS pins the MTKView's `contentScaleFactor` to the
-      layout scale** (`max(displayScale, backingScaleFactor())`, in
-      `layoutSubviews`): MTKView otherwise takes the screen's `nativeScale`,
+      still unverified. **iOS pins the Metal surface to the layout scale**
+      (`metalLayoutScaleFactor()`, `max(displayScale, backingScaleFactor())`,
+      in `layoutSubviews`: the MTKView's `contentScaleFactor`, or since
+      1.99.6 the layer surface's `hostContentsScale`): MTKView otherwise takes the screen's `nativeScale`,
       1.72 under iPad display zoom (More Space) against a 2.0 display scale
       (measured on an iPad Pro 13", 2026-10-30). The renderer lays the grid
       out at `metalRenderingScaleFactor()` (2.0) into that 1.72x texture, so

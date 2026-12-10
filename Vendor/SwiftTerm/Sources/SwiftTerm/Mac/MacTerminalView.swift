@@ -367,25 +367,11 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     ///
     /// Assigned on main, but read from the parse thread as well, so every
     /// access goes through `viewStateLock` — see `activeRenderLoop()`.
-    private var renderLoopStorage: RenderLoop?
-
-    /// The running render loop, or nil. Safe from any thread.
-    func activeRenderLoop () -> RenderLoop? {
-        viewStateLock.lock()
-        let loop = renderLoopStorage
-        viewStateLock.unlock()
-        guard let loop, loop.isRunning else { return nil }
-        return loop
-    }
-
-    var renderLoop: RenderLoop? {
-        viewStateLock.lock()
-        defer { viewStateLock.unlock() }
-        return renderLoopStorage
-    }
+    var renderLoopStorage: RenderLoop?
+    var usesMetalLayerSurfaceSetting = TerminalView.defaultUsesMetalLayerSurface
     /// Experimental GPU path: CoreText glyph atlas + Metal quads.
     /// Limitations: image caching is basic; GPU path is still evolving.
-    private var useMetalRenderer = false
+    var useMetalRenderer = false
     /// The NSWindow that the current `metalView`'s CAMetalLayer is bound to.
     /// CAMetalLayer's binding to a window's WindowServer surface doesn't
     /// survive being reparented across NSWindow instances — `present(_:)`
@@ -457,77 +443,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             }
             renderOwner.discardPreparedMetalSnapshot()
         }
-    }
-
-    /// True when frames are prepared and drawn on the render loop rather than
-    /// on the main thread.
-    ///
-    /// Only the layer surface can do this: `MTKView` draws from AppKit's
-    /// display cycle, which is main-thread only (io-gaps.md G1, WO-F4).
-    var usesRenderLoop: Bool {
-        activeRenderLoop() != nil
-    }
-
-    /// Whether frames are being prepared and drawn on a render loop rather
-    /// than on the main thread.
-    ///
-    /// Public because a report that names the renderer must ask what actually
-    /// ran rather than re-derive it from the launch flags — the two drifted
-    /// apart the moment the default changed, and a mislabelled row is worse
-    /// than no row.
-    public var isUsingRenderLoop: Bool {
-        usesRenderLoop
-    }
-
-    func startRenderLoopIfNeeded () {
-        guard usesMetalLayerSurfaceSetting, metalView?.needsExternalDrawCall == true else {
-            return
-        }
-        let owner = renderOwner
-        let applyEffects: @MainActor @Sendable (MainFrameEffects) -> Void = { [weak self] effects in
-            guard let self else { return }
-            var effects = effects
-            // A resize applied at once on main can come after this frame
-            // resized the terminal, and it has reported the newer size.
-            // Do not report the older one after it.
-            if let resized = effects.resizedTo {
-                let current = self.withTerminal {
-                    FrameTerminalSize(cols: $0.cols, rows: $0.rows)
-                }
-                if resized != current {
-                    effects.resizedTo = nil
-                }
-            }
-            self.applyFrameSideEffects(effects)
-        }
-        let loop = RenderLoop {
-            guard let effects = owner.renderPublishedFrame() else { return }
-            Task { @MainActor in applyEffects(effects) }
-        }
-        viewStateLock.lock()
-        renderLoopStorage = loop
-        viewStateLock.unlock()
-        loop.start()
-    }
-
-    func stopRenderLoop () {
-        viewStateLock.lock()
-        let loop = renderLoopStorage
-        renderLoopStorage = nil
-        viewStateLock.unlock()
-        loop?.invalidate()
-    }
-
-    /// Runs `body` on the main thread with no frame in flight.
-    ///
-    /// Use it for anything structural: replacing the surface, tearing the
-    /// renderer down, drawing a frame synchronously. Must not be called while
-    /// holding the terminal lock — see `RenderLoop.frameLock`.
-    func withRenderLoopSuspended<T> (_ body: () -> T) -> T {
-        guard let renderLoop, renderLoop.isRunning else { return body() }
-        renderLoop.frameLock.lock()
-        defer { renderLoop.frameLock.unlock() }
-        return body()
     }
 
 #endif
@@ -750,7 +665,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    private func updateMetalRenderer(enabled: Bool) throws {
+    func updateMetalRenderer(enabled: Bool) throws {
         if enabled {
             if metalView != nil {
                 return
@@ -803,85 +718,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         max(1, metalScaleFactorOverride ?? backingScaleFactor())
     }
 
-    /// The value `usesMetalLayerSurface` starts at. `SWIFTTERM_METAL_LAYER=0`
-    /// picks the `MTKView` surface at launch, the same way `--metal` picks the
-    /// renderer at launch — an initial value, not the switch itself.
-    static let defaultUsesMetalLayerSurface =
-        ProcessInfo.processInfo.environment["SWIFTTERM_METAL_LAYER"] != "0"
-
-    /// Whether the renderer draws into a `CAMetalLayer` this view owns, which
-    /// is what lets frames be prepared and drawn on a render loop instead of
-    /// the main thread (io-gaps.md G1).
-    ///
-    /// **On by default since WO-F5.** On the bidi flood the main-thread stall
-    /// p99 is 0.03–0.12 ms against 6.9–19.1 ms for `MTKView`, with throughput
-    /// and frame production unchanged.
-    ///
-    /// Settable at runtime, like ``setUseMetal(_:)``: setting it while Metal
-    /// is active rebuilds the surface in place, so a misbehaving frame can be
-    /// compared against the other surface without relaunching and losing
-    /// whatever provoked it. `MTKView` remains the only surface on iOS.
-    public var usesMetalLayerSurface: Bool {
-        get { usesMetalLayerSurfaceSetting }
-        set { try? setUsesMetalLayerSurface(newValue) }
-    }
-
-    /// Selects the Metal surface, rebuilding it if Metal is already running.
-    ///
-    /// Throws for the same reasons ``setUseMetal(_:)`` does — the rebuild can
-    /// fail to create a device, renderer or shader library — in which case the
-    /// view falls back to Core Graphics rather than keeping a dead surface.
-    public func setUsesMetalLayerSurface(_ enabled: Bool) throws {
-        guard usesMetalLayerSurfaceSetting != enabled else { return }
-        usesMetalLayerSurfaceSetting = enabled
-        // Not running Metal: the choice applies the next time it starts.
-        guard useMetalRenderer else { return }
-        try updateMetalRenderer(enabled: false)
-        try updateMetalRenderer(enabled: true)
-    }
-
-    private var usesMetalLayerSurfaceSetting =
-        TerminalView.defaultUsesMetalLayerSurface
-
     /// Builds the Metal surface configured for terminal rendering. Used by both
     /// initial Metal enablement and `rebindMetalRendererToWindow` so the two
     /// paths can never drift out of sync on configuration.
-
-    /// Connects a surface to its renderer.
-    ///
-    /// The two surfaces are driven differently, and this is the only place
-    /// that difference lives: `MTKView` calls its delegate from AppKit's
-    /// display cycle, while the layer surface has no delegate and asks us for
-    /// a frame through a closure — which is what lets a render loop take over
-    /// in WO-F4.
-    private func bindSurface(_ surface: NSView & MetalRenderTarget)
-        -> MetalMainActorDrawDelegate?
-    {
-        if let mtkView = surface as? MTKView {
-            let delegate = MetalMainActorDrawDelegate(terminalView: self,
-                                                       renderOwner: renderOwner)
-            mtkView.delegate = delegate
-            return delegate
-        } else if let layerView = surface as? TerminalMetalLayerView {
-            let frameSignal = frameDriver.signal
-            layerView.onNeedsDisplay = {
-                // Marking dirty, not rendering: the surface asks for a frame
-                // from AppKit's layout pass, and the render loop is what turns
-                // that into a draw on the next tick.
-                frameSignal.markDirty()
-            }
-        }
-        return nil
-    }
-
-    private func unbindSurface(_ surface: (NSView & MetalRenderTarget)?) {
-        if let mtkView = surface as? MTKView {
-            mtkView.delegate = nil
-        } else if let layerView = surface as? TerminalMetalLayerView {
-            layerView.onNeedsDisplay = nil
-        }
-    }
-
     private func makeMetalView(frame: CGRect, device: MTLDevice) -> (NSView & MetalRenderTarget) {
         if usesMetalLayerSurfaceSetting {
             let layerView = TerminalMetalLayerView(frame: frame)
@@ -1121,25 +960,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         guard let prepared = prepareFrame(viewState: viewState) else { return }
         updateCursorPosition(from: prepared.cursor, rowCount: prepared.cursorRowCount)
         submitFrameDraw(prepared)
-        let effects = prepared.mainEffects
-        Task { @MainActor [weak self] in
-            guard let self, self.uiShutdownState == .active else { return }
-            var effects = effects
-            // Output can arrive, and a display-link frame can run, before this
-            // Task: report the current scroll position, and drop a size that a
-            // newer frame has already reported.
-            let (current, scrollPosition) = self.withTerminal {
-                (FrameTerminalSize(cols: $0.cols, rows: $0.rows), self.scrollPositionLocked())
-            }
-            effects.scrollPosition = scrollPosition
-            // Use the blink rows from the latest frame. The captured rows can
-            // stop a timer that a newer frame started, or start an old timer.
-            effects.blinkRows = self.publishedBlinkRows()
-            if let resized = effects.resizedTo, resized != current {
-                effects.resizedTo = nil
-            }
-            self.applyFrameSideEffects(effects)
-        }
+        scheduleDeferredFrameSideEffects(prepared.mainEffects)
     }
 
     open override func viewDidMoveToWindow() {
@@ -2465,7 +2286,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     ///
     /// The view calls it on the main thread, outside the terminal lock, on
     /// each pointer update over a link, so it must be fast. It changes only
-    /// the pointer: a click still sends the link to `requestOpenLink`.
+    /// the pointer and the preview: a click still sends the link to
+    /// `requestOpenLink`.
+    ///
+    /// The Command-hover preview of an OSC 8 link also uses it. When it returns
+    /// false, the preview marks the target "(blocked)". When it returns true
+    /// for a link that the default policy blocks, the preview shows the
+    /// original target, because the default target can be wrong.
     ///
     /// - Parameters:
     ///   - link: The target as the terminal output has it: the OSC 8 URI, or
@@ -3801,15 +3628,22 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     func calculateMouseHitLocked (at point: CGPoint) -> (grid: Position, pixels: Position)
     {
         terminal.terminalLock.preconditionLocked()
+        let displayBuffer = terminal.displayBuffer
+        let maxCol = max (0, terminal.cols - 1)
+        let maxRow = max (0, displayBuffer.lines.count - 1)
+        guard let currentCellDimension = cellDimension else {
+            let safeRow = min (max (0, displayBuffer.yDisp), maxRow)
+            return (Position(col: 0, row: safeRow), Position(col: 0, row: 0))
+        }
         func toInt (_ p: NSPoint) -> Position {
             let scale = backingScaleFactor()
             let width = terminalPixelCount(
                 cells: terminal.cols,
-                cellPoints: cellDimension.width,
+                cellPoints: currentCellDimension.width,
                 scale: scale)
             let height = terminalPixelCount(
                 cells: terminal.rows,
-                cellPoints: cellDimension.height,
+                cellPoints: currentCellDimension.height,
                 scale: scale)
             return Position(
                 col: terminalDevicePixelIndex(
@@ -3821,13 +3655,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                     scale: scale,
                     pixelCount: height))
         }
-        let displayBuffer = terminal.displayBuffer
-        let col = Int (point.x / cellDimension.width)
-        let row = Int ((frame.height-point.y) / cellDimension.height)
-        var colValue = min (max (0, col), terminal.cols-1)
-        let bufferRow = row + displayBuffer.yDisp
-        let maxRow = max (0, displayBuffer.lines.count - 1)
-        let rowValue = min (max (0, bufferRow), maxRow)
+        var colValue = terminalCellIndex(
+            offset: point.x,
+            cellSize: currentCellDimension.width,
+            minIndex: 0,
+            maxIndex: maxCol)
+        let row = terminalCellIndex(
+            offset: frame.height - point.y,
+            cellSize: currentCellDimension.height,
+            minIndex: -displayBuffer.yDisp,
+            maxIndex: maxRow - displayBuffer.yDisp)
+        let rowValue = min (max (0, row + displayBuffer.yDisp), maxRow)
         // In BiDi rows the clicked (visual) column is translated back to the
         // logical buffer column it displays.
         if rowValue < displayBuffer.lines.count,
@@ -3848,10 +3686,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    private func sharedMouseEventLocked(with event: NSEvent) {
+    private func sharedMouseEventLocked(with event: NSEvent, at point: CGPoint? = nil) {
         terminal.terminalLock.preconditionLocked()
         let displayBuffer = terminal.displayBuffer
-        let hit = calculateMouseHitLocked(at: convert(event.locationInWindow, from: nil))
+        let hit = calculateMouseHitLocked(at: point ?? convert(event.locationInWindow, from: nil))
         let buttonFlags = encodeMouseEventLocked(with: event)
         let screenRow = max (0, min (displayBuffer.rows - 1, hit.grid.row - displayBuffer.yDisp))
         terminal.sendEvent(buttonFlags: buttonFlags, x: hit.grid.col, y: screenRow, pixelX: hit.pixels.col, pixelY: hit.pixels.row)
@@ -4011,7 +3849,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
+    private var ignoredPrimaryPointerPress = false
+
     open override func mouseDown(with event: NSEvent) {
+        let pressPoint = convert(event.locationInWindow, from: nil)
+        guard pressPoint.x.isFinite, pressPoint.y.isFinite else {
+            cancelLocalSelectionDragIfNeeded()
+            ignoredPrimaryPointerPress = true
+            return
+        }
+        ignoredPrimaryPointerPress = false
         let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
         didSelectionDrag = false
         previousPressureStage = 0
@@ -4029,7 +3876,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 didDrag: false,
                 clickCount: event.clickCount,
                 pressWasSemanticEligible: false)
-            let pressPoint = convert(event.locationInWindow, from: nil)
             let pressLocation = calculateMouseHitLocked(at: pressPoint).grid
             pointerPressPoint = pressPoint
             pointerPressGrid = pressLocation
@@ -4178,12 +4024,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     private func isSelectionDrag(to point: CGPoint, hit: Position, yDisp: Int) -> Bool {
         guard let pressPoint = pointerPressPoint,
-              let pressScreenGrid = pointerPressScreenGrid else {
+              let pressScreenGrid = pointerPressScreenGrid,
+              let currentCellDimension = cellDimension else {
             return false
         }
         let screenGrid = Position(col: hit.col, row: hit.row - yDisp)
         if screenGrid != pressScreenGrid { return true }
-        let threshold = max(3, min(cellDimension.width, cellDimension.height) / 2)
+        let threshold = max(3, min(currentCellDimension.width, currentCellDimension.height) / 2)
         return hypot(point.x - pressPoint.x, point.y - pressPoint.y) >= threshold
     }
     
@@ -4193,6 +4040,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             // got as a mouse report.
             let pressWasLocal = pointerPressSnapshot.pressWasSemanticEligible || optionDragIsLocal
             let wasSelectionDrag = didSelectionDrag || optionDragIsLocal
+            ignoredPrimaryPointerPress = false
             didSelectionDrag = false
             pointerPressSnapshot.pressWasSemanticEligible = false
             pointerPressPoint = nil
@@ -4215,7 +4063,27 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         stopSelectionAutoScrollTimer()
         autoScrollDelta = 0
         lastSelectionDragPoint = nil
+        guard !ignoredPrimaryPointerPress else {
+            return
+        }
         let releasePoint = convert(event.locationInWindow, from: nil)
+        guard releasePoint.x.isFinite, releasePoint.y.isFinite else {
+            // Skip local selection/link handling for a non-finite release, but
+            // still deliver any held press and mouse-release report (at the press
+            // location when available) so apps do not remain stuck with a pressed button.
+            withTerminal { terminal in
+                if let press = heldOptionPress {
+                    heldOptionPress = nil
+                    if reportsMouseLocked(for: event), terminal.mouseMode.sendButtonPress() {
+                        sharedMouseEventLocked(with: press)
+                    }
+                }
+                if reportsMouseLocked(for: event), terminal.mouseMode.sendButtonRelease() {
+                    sharedMouseEventLocked(with: event, at: pointerPressPoint)
+                }
+            }
+            return
+        }
         let (hit, startedDrag) = withTerminal { terminal -> (Position, Bool) in
             let hit = calculateMouseHitLocked(at: releasePoint).grid
             let leftReporting = releaseHeldOptionPressForDragLocked(to: releasePoint, hit: hit)
@@ -4297,7 +4165,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     open override func mouseDragged(with event: NSEvent) {
+        guard !ignoredPrimaryPointerPress else {
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
+        guard point.x.isFinite, point.y.isFinite else {
+            return
+        }
         let dragInfo = withTerminal { terminal -> (hit: Position, displayYDisp: Int, displayRows: Int, handled: Bool) in
             let displayBuffer = terminal.displayBuffer
             let mouseHit = calculateMouseHitLocked(at: point)
@@ -4426,6 +4300,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     var urlPreview: NSTextField?
+    private var urlPreviewTarget: (link: String, display: String, directory: String?)?
     private var lastReportedLink: String?
     func previewUrl (payload: String)
     {
@@ -4434,7 +4309,31 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             return
         }
         if let (target, _) = urlAndParamsFrom(payload: payload) {
-            let url = UntrustedTerminalLink(target).displayString
+            let directory = withTerminal { $0.hostCurrentDirectory }
+            let url: String
+            if let cached = urlPreviewTarget, cached.link == target, cached.directory == directory {
+                url = cached.display
+            } else {
+                // linkTarget takes the nonrecursive terminal lock; call outside withTerminal.
+                let resolved = linkTarget(target, isExplicit: true)
+                let allowedByDefault: Bool
+                if case .deny = resolved.decision { allowedByDefault = false } else { allowedByDefault = true }
+                // The preview and the pointer give the same verdict. Store the
+                // default answer first, so that the default pointerShowsHand
+                // does not call the resolver again.
+                pointerLinkDecision = (target, true, directory, resolvesLinksAgainstShellDirectory, allowedByDefault)
+                if !pointerShowsHand(overLink: target, isExplicit: true) {
+                    url = resolved.displayString + " (blocked)"
+                } else if allowedByDefault {
+                    url = resolved.displayString
+                } else {
+                    // The host opens a link that the default policy blocks,
+                    // so the default target can be wrong. Show the original.
+                    url = UntrustedTerminalLink(target).originalDisplayString
+                }
+                // Cache the display until the preview or session changes.
+                urlPreviewTarget = (target, url, directory)
+            }
             if let up = urlPreview {
                 up.stringValue = url
                 up.sizeToFit()
@@ -4457,8 +4356,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
     
+    func refreshPreviewUrl ()
+    {
+        if let cached = urlPreviewTarget {
+            previewUrl(payload: ";" + cached.link)
+        }
+    }
+
     func removePreviewUrl ()
     {
+        urlPreviewTarget = nil
         if let urlPreview = self.urlPreview {
             urlPreview.removeFromSuperview()
             self.urlPreview = nil
@@ -5320,8 +5227,61 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     public var resolvesLinksAgainstShellDirectory = false {
         didSet {
             guard resolvesLinksAgainstShellDirectory != oldValue else { return }
+            removePreviewUrl()
             refreshPointer()
         }
+    }
+
+    /// Resolves a path from the terminal output with the host's knowledge
+    /// of the session, for example a container or a project directory.
+    ///
+    /// The view calls this method when a link goes through its default opening
+    /// policy. `link` is the text as the terminal output has it, for example
+    /// "main.swift:12", "Makefile:3" or "~/notes.txt". URLs such as
+    /// "https://example.com" and "tel:5551234", text with unsafe characters,
+    /// and paths from a remote host in OSC 7 do not come to this method.
+    ///
+    /// `shellDirectory` is the local shell directory from OSC 7, or nil when
+    /// there is none. It is given even if `resolvesLinksAgainstShellDirectory`
+    /// is false. OSC 7 is terminal output, so it does not prove that the
+    /// session is local.
+    ///
+    /// Return one of these:
+    /// - `.file(url)`: open this file URL. Remove a `:line` or `:line:column`
+    ///   suffix first. The file still goes through SwiftTerm's file checks.
+    ///   A URL that is not a file URL blocks the link.
+    /// - `.blocked`: do not open the link. The click shows an alert.
+    /// - `.useDefault`: use the default policy, as if this method was not
+    ///   overridden. Return it for the paths that your host does not know.
+    ///
+    /// The default implementation returns `.useDefault`.
+    ///
+    /// The view calls this method on the main thread: on a click, from
+    /// `TerminalLinkRequest.isAllowedByDefaultPolicy(_:)`, and from the default
+    /// ``pointerShowsHand(overLink:isExplicit:)``. The last one runs when the
+    /// pointer moves onto a link, and for the OSC 8 preview. So it must be
+    /// fast and must not block. Do not call `withTerminal` or `getTerminal()`:
+    /// a host that calls `isAllowedByDefaultPolicy(_:)` from a callback can
+    /// hold the terminal lock.
+    ///
+    /// The pointer and the preview keep the answer while they stay on the link.
+    /// When your answers change, call ``invalidateLocalLinkResolution()``.
+    /// A click always resolves and checks the file again.
+    ///
+    /// A file URL has no line or column. To open a file at a line, or to
+    /// resolve a path with an async step, implement
+    /// `requestOpenLink(source:request:)` and call `request.openDefault(_:)`.
+    open func resolveLocalLink(_ link: String, shellDirectory: URL?) -> TerminalLocalLinkResolution {
+        .useDefault
+    }
+
+    /// Tells the view that the answers of
+    /// ``resolveLocalLink(_:shellDirectory:)`` changed. The view removes the
+    /// answers that the pointer and the preview keep, and updates the pointer.
+    public func invalidateLocalLinkResolution() {
+        removePreviewUrl()
+        pointerLinkDecision = nil
+        refreshPointer()
     }
 }
 
