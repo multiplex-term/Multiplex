@@ -4,49 +4,71 @@ import XCTest
 final class ReleaseNotesTests: XCTestCase {
     // MARK: Content
 
-    /// The card speaks for the newest release only — 1.5.2's features, not a
+    /// The card speaks for the newest release only — 1.6's features, not a
     /// merge of every release the log still carries.
     func testTheCardAnnouncesTheNewestRelease() {
-        XCTAssertEqual(ReleaseNotes.version, "1.5.2")
+        XCTAssertEqual(ReleaseNotes.version, "1.6")
         XCTAssertEqual(
             ReleaseNotes.releases.map(\.version),
-            ["1.5.2", "1.5.1", "1.5", "1.4.2", "1.4.1", "1.4", "1.3.1", "1.3"]
+            ["1.6", "1.5.2", "1.5.1", "1.5", "1.4.2", "1.4.1", "1.4", "1.3.1", "1.3"]
         )
         XCTAssertEqual(ReleaseNotes.releases.first?.version, ReleaseNotes.version)
         XCTAssertEqual(ReleaseNotes.promise, ReleaseNotes.current.promise)
     }
 
-    /// A patch release shows what each platform has: FIND everywhere, then
-    /// the row about this device — the key row on iPhone, Display Zoom on
-    /// iPad, the keyboard lock on Vision Pro.
+    /// Rex and the Agent browser lead on every device; the fourth row is the
+    /// one about this device — the Live Activity fix on iPhone, the Pencil
+    /// on iPad, and the lit backend key where neither applies.
     func testTheCardLeadsWithTheRowAboutThisPlatform() {
         XCTAssertEqual(
             ReleaseNotes.highlights(for: .phone).map(\.id),
-            ["viewerfind", "duokeyrow", "slashcommand"]
+            ["rex", "rexpanes", "agentbrowser", "duoliveactivity"]
         )
         XCTAssertEqual(
             ReleaseNotes.highlights(for: .pad).map(\.id),
-            ["viewerfind", "displayzoom", "slashcommand"]
+            ["rex", "rexpanes", "agentbrowser", "pencillock"]
         )
         XCTAssertEqual(
             ReleaseNotes.highlights(for: .vision).map(\.id),
-            ["viewerfind", "visionkeylock", "slashcommand"]
+            ["rex", "rexpanes", "agentbrowser", "windowkey"]
         )
     }
 
     func testThePlatformScopedFixesKeepTheirScoping() {
         for platform in ReleaseNotePlatform.allCases {
             let ids = ReleaseNotes.entries(for: platform).map(\.id)
+            XCTAssertEqual(ids.contains("pencillock"), platform == .pad)
+            XCTAssertEqual(ids.contains("duoliveactivity"), platform == .phone)
+            XCTAssertTrue(ids.contains("rex"))
+            XCTAssertTrue(ids.contains("agentbrowser"))
+        }
+    }
+
+    /// The 1.5.2 record rides along under the 1.6 log with its card intact.
+    func testTheBankedOneFiveTwoRecordKeepsItsPlatformScoping() throws {
+        let v152 = try XCTUnwrap(ReleaseNotes.releases.first { $0.version == "1.5.2" })
+        XCTAssertEqual(
+            v152.highlights(for: .phone).map(\.id),
+            ["viewerfind", "duokeyrow", "slashcommand"]
+        )
+        XCTAssertEqual(
+            v152.highlights(for: .pad).map(\.id),
+            ["viewerfind", "displayzoom", "slashcommand"]
+        )
+        XCTAssertEqual(
+            v152.highlights(for: .vision).map(\.id),
+            ["viewerfind", "visionkeylock", "slashcommand"]
+        )
+        for platform in ReleaseNotePlatform.allCases {
+            let ids = v152.entries(for: platform).map(\.id)
             XCTAssertEqual(ids.contains("visionkeylock"), platform == .vision)
             XCTAssertEqual(ids.contains("duokeyrow"), platform == .phone)
             XCTAssertEqual(ids.contains("phonelockkeys"), platform == .phone)
             XCTAssertEqual(ids.contains("displayzoom"), platform == .pad)
-            XCTAssertTrue(ids.contains("viewerfind"))
-            XCTAssertTrue(ids.contains("slashcommand"))
         }
     }
 
-    /// The 1.5.1 record rides along under the 1.5.2 log with its card intact.
+    /// The 1.5.1 record rides along under the 1.6 log with its card intact.
     func testTheBankedOneFiveOneRecordKeepsItsPlatformScoping() throws {
         let v151 = try XCTUnwrap(ReleaseNotes.releases.first { $0.version == "1.5.1" })
         for platform in ReleaseNotePlatform.iOS {
@@ -67,7 +89,7 @@ final class ReleaseNotesTests: XCTestCase {
         }
     }
 
-    /// The 1.5 record rides along under the 1.5.2 log with its card intact.
+    /// The 1.5 record rides along under the 1.6 log with its card intact.
     func testTheBankedOneFiveRecordKeepsItsPlatformScoping() throws {
         let v15 = try XCTUnwrap(ReleaseNotes.releases.first { $0.version == "1.5" })
         XCTAssertEqual(
@@ -325,7 +347,7 @@ final class ReleaseNotesTests: XCTestCase {
     /// 1.3.1's notes to the people who already saw 1.3's.
     func testANewNotesReleaseReopensTheCard() {
         XCTAssertEqual(
-            ReleaseNotesGate.decide(lastSeen: "1.5.1", current: ReleaseNotes.version, installHasPriorUse: true),
+            ReleaseNotesGate.decide(lastSeen: "1.5.2", current: ReleaseNotes.version, installHasPriorUse: true),
             .show
         )
         XCTAssertEqual(
@@ -350,7 +372,7 @@ final class ReleaseNotesTests: XCTestCase {
     /// alone, compares equal, and must not re-present old notes.
     func testABuildWithoutItsOwnNotesDoesNotReopenTheCard() {
         XCTAssertEqual(
-            ReleaseNotesGate.decide(lastSeen: "1.5.2", current: ReleaseNotes.version, installHasPriorUse: true),
+            ReleaseNotesGate.decide(lastSeen: "1.6", current: ReleaseNotes.version, installHasPriorUse: true),
             .nothing
         )
         XCTAssertEqual(

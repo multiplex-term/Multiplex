@@ -138,7 +138,7 @@ struct ReleaseNotesRelease: Equatable {
 enum ReleaseNotes {
     /// Newest first. The launch card speaks only for the first; the log
     /// carries them all.
-    static let releases: [ReleaseNotesRelease] = [v152, v151, v15, v142, v141, v14, v131, v13]
+    static let releases: [ReleaseNotesRelease] = [v16, v152, v151, v15, v142, v141, v14, v131, v13]
 
     /// The release the launch card announces.
     static var current: ReleaseNotesRelease { releases[0] }
@@ -176,6 +176,155 @@ enum ReleaseNotes {
     static func alsoLine(for platform: ReleaseNotePlatform) -> String? {
         current.alsoLine(for: platform)
     }
+
+    // MARK: - 1.6
+
+    private static let v16 = ReleaseNotesRelease(
+        version: "1.6",
+        promise: "Rex sessions join the wall beside tmux and herdr, and a "
+            + "host's agents can open web pages beside your terminal.",
+        entries: [
+            ReleaseNoteEntry(
+                id: "rex",
+                bank: .backends,
+                title: "Rex sessions on the wall",
+                body: "A host that runs Rex (superlogical.com/rex) can show "
+                    + "its Rex sessions as tiles beside its tmux and herdr "
+                    + "ones. Press + REX on the host's rail, or check REX in "
+                    + "Host Settings → Backends. Agents in a Rex terminal "
+                    + "show RUNNING and NEEDS YOU on the tile.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all,
+                mention: nil
+            ),
+            ReleaseNoteEntry(
+                id: "rexpanes",
+                bank: .backends,
+                title: "A Rex tab draws its panes",
+                body: "A tile opens the Rex window as a tab, with its panes "
+                    + "laid out as in Rex. Tap a pane to type in it; drag the "
+                    + "line between two panes to resize them. The REX key "
+                    + "splits the focused pane right or down, zooms or closes "
+                    + "it, opens a new Rex tab, or switches to another "
+                    + "terminal of the session.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all,
+                mention: nil
+            ),
+            ReleaseNoteEntry(
+                id: "rexnew",
+                bank: .backends,
+                title: "New Rex sessions",
+                body: "New Session and + TAB can create a Rex session while "
+                    + "a Rex server is running on the host. Without one, the "
+                    + "app says so and creates nothing.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all,
+                mention: "new Rex sessions"
+            ),
+            ReleaseNoteEntry(
+                id: "agentbrowser",
+                bank: .terminal,
+                title: "Agent browser (experimental)",
+                body: "Host Settings → Agent browser lets a host's agents "
+                    + "open and operate web pages in tabs beside your "
+                    + "terminal, loaded through the host. It is off by "
+                    + "default and needs mpx 0.2 on the host; INSTALL SKILL "
+                    + "shows the agents how to use it.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all,
+                mention: nil
+            ),
+            ReleaseNoteEntry(
+                id: "windowkey",
+                bank: .terminal,
+                title: "The backend key lights for more windows",
+                body: "The TMUX, HRDR or REX key lights up when the session "
+                    + "has more than one window to switch between.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all,
+                mention: "a backend key that lights for more windows"
+            ),
+            ReleaseNoteEntry(
+                id: "pencillock",
+                bank: .terminal,
+                title: "Apple Pencil respects a locked keyboard",
+                body: "With the keyboard locked, Apple Pencil no longer "
+                    + "writes on the terminal: a stroke taps, selects and "
+                    + "scrolls like a finger. Unlocked, the Pencil still "
+                    + "handwrites text.",
+                tag: "iPad",
+                platforms: [.pad],
+                mention: "Apple Pencil that respects a locked keyboard"
+            ),
+            ReleaseNoteEntry(
+                id: "duoliveactivity",
+                bank: .terminal,
+                title: "The side column clears a Live Activity",
+                body: "When a Live Activity pushes the clock and Wi-Fi "
+                    + "symbols down the side column, the column's buttons "
+                    + "move down with them instead of sitting underneath, "
+                    + "and move back up when it ends.",
+                tag: "iPhone Duo",
+                platforms: [.phone],
+                mention: "a side column that clears a Live Activity"
+            ),
+        ],
+        highlights: [
+            ReleaseNoteHighlight(
+                id: "rex",
+                covers: ["rex"],
+                title: "Rex sessions on the wall",
+                body: "Press + REX on a host's rail: one tile per Rex "
+                    + "session.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all
+            ),
+            ReleaseNoteHighlight(
+                id: "rexpanes",
+                covers: ["rexpanes"],
+                title: "A Rex tab draws its panes",
+                body: "Tap a pane to type; the REX key splits, zooms and "
+                    + "closes.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all
+            ),
+            ReleaseNoteHighlight(
+                id: "agentbrowser",
+                covers: ["agentbrowser"],
+                title: "Agent browser (experimental)",
+                body: "Agents open web pages beside your terminal. Turn it "
+                    + "on in Host Settings.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all
+            ),
+            ReleaseNoteHighlight(
+                id: "pencillock",
+                covers: ["pencillock"],
+                title: "Apple Pencil respects a locked keyboard",
+                body: "A stroke scrolls and selects instead of writing.",
+                tag: nil,
+                platforms: [.pad]
+            ),
+            ReleaseNoteHighlight(
+                id: "duoliveactivity",
+                covers: ["duoliveactivity"],
+                title: "The side column clears a Live Activity",
+                body: "On iPhone Duo its buttons move below the clock.",
+                tag: nil,
+                platforms: [.phone]
+            ),
+            ReleaseNoteHighlight(
+                id: "windowkey",
+                covers: ["windowkey"],
+                title: "The backend key lights for more windows",
+                body: "TMUX, HRDR or REX lights when there is a window to "
+                    + "switch to.",
+                tag: nil,
+                platforms: ReleaseNotePlatform.all
+            ),
+        ]
+    )
 
     // MARK: - 1.5.2
 

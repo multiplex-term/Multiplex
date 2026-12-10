@@ -1,5 +1,7 @@
-Multiplex 1.5.2 — find text in the file viewer, and lock the keyboard closed.
+Multiplex 1.6 — Rex sessions join the wall beside tmux and herdr, and a host's agents can open web pages beside your terminal.
 
-• File viewer: press FIND on the bar, or Command-F with a keyboard, and type. Every match is marked, with a count; Return or the arrows step through them. It works on code, diffs, and rendered markdown, and stays open as you pick other files.
-• Lock the keyboard closed: hold the keyboard key under the window, or choose Lock Keyboard Closed in the three-dot menu. Selecting the terminal no longer brings up the keyboard, and the other keys under the window keep working.
-• Tapping a slash command such as /compact in an agent's input bar no longer offers to open it as a file.
+• Rex: a host that runs Rex (superlogical.com/rex) can show its Rex sessions as tiles beside its tmux and herdr ones. Press + REX on the host's rail, or check REX in Host Settings under Backends.
+• A Rex tile opens as a tab with its panes laid out as in Rex. Tap a pane to type in it, and drag the line between two panes to resize them. The REX key splits the focused pane right or down, zooms or closes it, opens a new Rex tab, or switches to another terminal of the session.
+• New Session and + TAB can create a Rex session while a Rex server is running on the host.
+• Agent browser (experimental): turn it on in Host Settings and that host's agents can open and operate web pages in tabs beside your terminal, loaded through the host. It needs mpx 0.2 on the host; INSTALL SKILL shows the agents how to use it.
+• The TMUX, HRDR, or REX key lights up when the session has more than one window.
